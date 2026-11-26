@@ -64,7 +64,8 @@ def arrange(items, area, anchor='top', margin=12, gap=12):
     return positions
 
 
-KEYS = [('top', 0x26, 'Up'), ('right', 0x27, 'Right'), ('left', 0x25, 'Left'), ('toggle_visibility', 0x28, 'Down')]
+KEYS = [('top', 0x26, 'Up'), ('right', 0x27, 'Right'), ('left', 0x25, 'Left'),
+        ('toggle_visibility', 0x0D, 'Enter'), ('observatory', 0x46, 'F')]
 
 
 def menu_after(rectangles, area, anchor='top', size=36, gap=12):
@@ -131,7 +132,7 @@ class GlobalHotkeys:
                 lambda ident, modifiers, key: user.RegisterHotKey(None, ident, modifiers, key),
                 lambda ident: user.UnregisterHotKey(None, ident))
             if not held:
-                self.error = 'Atajos de flechas ocupados; utiliza el menú de los avatares.'
+                self.error = 'Atajos de tiamos ocupados; utiliza el menú de los avatares.'
             self.ready.set()
             message = W.MSG()
             while not self.stop.wait(.03):

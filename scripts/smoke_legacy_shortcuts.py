@@ -1,4 +1,4 @@
-"""Exercise v1 live-session shortcut compatibility on a private bus/settings."""
+"""Exercise v1/v2 live-session shortcut compatibility on a private bus/settings."""
 import os
 from pathlib import Path
 import queue
@@ -32,13 +32,31 @@ def inside():
     finally:
         shortcuts.close()
     assert parent.get_strv('custom-keybindings') == [other]
+    # A loaded v2 extension grabs the placement keys natively; only the newer
+    # actions go through named shortcuts until the next login.
+    subset = {'toggle_visibility': 'Return', 'observatory': 'f'}
+    shortcuts = LegacyShortcuts(connection, events, subset)
+    try:
+        assert shortcuts.labels == {'toggle_visibility': 'Ctrl+Alt+Enter', 'observatory': 'Ctrl+Alt+F'}
+        assert parent.get_strv('custom-keybindings') == [other, *(PREFIX+action+'/' for action in subset)]
+        for action in subset:
+            setting = Gio.Settings.new_with_path(SCHEMA+'.custom-keybinding', PREFIX+action+'/')
+            assert setting.get_string('binding') == '<Control><Alt>'+subset[action]
+            subprocess.run(shlex.split(setting.get_string('command')), check=True, timeout=5)
+            deadline = time.monotonic()+3
+            while events.empty() and time.monotonic() < deadline:
+                shortcuts.poll(); time.sleep(.02)
+            assert events.get_nowait() == action
+    finally:
+        shortcuts.close()
+    assert parent.get_strv('custom-keybindings') == [other]
     # Startup cleanup also removes bindings left without a live receiver.
     stale = Gio.Settings.new_with_path(SCHEMA+'.custom-keybinding', PREFIX+'cycle_next/')
     stale.set_string('name', 'tiamos cycle_next')
     parent.set_strv('custom-keybindings', [other, PREFIX+'cycle_next/'])
     clear_owned()
     assert parent.get_strv('custom-keybindings') == [other]
-    print('PASS two placement signals, unrelated shortcuts preserved, shutdown and stale-binding cleanup')
+    print('PASS placement, visibility and observatory signals; v2 subset; unrelated shortcuts preserved; shutdown and stale-binding cleanup')
 
 
 if __name__ == '__main__':

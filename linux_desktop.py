@@ -15,6 +15,10 @@ from platform_runtime import PortableWindows
 SERVICE = 'org.agentlings.Desktop'
 OBJECT = '/org/agentlings/Desktop'
 INTERFACE = 'org.agentlings.Desktop1'
+# Actions grabbed by extension v2, which predates the visibility and
+# observatory shortcuts and does not report its action list.
+PLACEMENT_ACTIONS = ('cycle_next', 'cycle_previous')
+EVENTS = ('top', 'left', 'right', 'toggle_visibility', 'observatory', 'cycle_next', 'cycle_previous')
 
 
 class DesktopBridge:
@@ -24,6 +28,7 @@ class DesktopBridge:
         self.available = False
         self.events = queue.Queue()
         self.labels = {}
+        self.actions = None
         self.attached = False
         self.want_shortcuts = False
         self.next_poll = 0
@@ -52,20 +57,22 @@ class DesktopBridge:
             if data.get('version') != 1:
                 raise ValueError('Unsupported desktop protocol')
             now = time.monotonic()
+            missing = set(self.actions or PLACEMENT_ACTIONS) - set(self.labels)
             if self.want_shortcuts and (not self.attached or
-                    (not self.labels and now >= self.next_attach)):
+                    (missing and now >= self.next_attach)):
                 # A failed grab can be transient during login or stale-binding
                 # cleanup. Keep ownership, but retry without busy polling or
                 # re-grabbing shortcuts that already work.
                 self.next_attach = now + 3
                 attached = json.loads(self.call('Attach')[0])
                 self.labels = attached['labels']
+                self.actions = attached.get('actions')
                 self.attached = True
                 data.update(attached)
             elif self.attached:
                 self.labels = data.get('labels', {})
             for event in data.get('events', []):
-                if event in ('top', 'left', 'right', 'toggle_visibility', 'cycle_next', 'cycle_previous'):
+                if event in EVENTS:
                     self.events.put(event)
             self.data, self.available, self.error = data, True, data.get('error')
         except Exception:
@@ -86,6 +93,7 @@ class DesktopBridge:
         self.connection = None
         self.available = self.attached = self.want_shortcuts = False
         self.labels = {}
+        self.actions = None
 
 
 _bridges = threading.local()
@@ -160,15 +168,25 @@ class LinuxHotkeys:
             self.bridge.call('Detach')
             self.bridge.want_shortcuts = self.bridge.attached = False
             self.bridge.labels = {}
-            try:
-                from linux_legacy_shortcuts import LegacyShortcuts
-                self.legacy = LegacyShortcuts(self.bridge.connection, self.events)
-            except Exception as error:
-                self.compatibility_error = str(error)
+            self._start_legacy()
+        elif self.bridge.attached and self.bridge.actions is None:
+            # Extension v2 grabs only the placement keys until the next login.
+            # Deliver the newer actions through named custom shortcuts meanwhile.
+            from linux_legacy_shortcuts import ACTIONS
+            self._start_legacy({action: key for action, key in ACTIONS.items() if action not in PLACEMENT_ACTIONS})
+
+    def _start_legacy(self, actions=None):
+        try:
+            from linux_legacy_shortcuts import LegacyShortcuts
+            self.legacy = LegacyShortcuts(self.bridge.connection, self.events, actions)
+        except Exception as error:
+            self.compatibility_error = str(error)
 
     @property
     def labels(self):
-        return self.legacy.labels if self.legacy else self.bridge.labels
+        if not self.legacy:
+            return self.bridge.labels
+        return {**self.bridge.labels, **self.legacy.labels} if self.bridge.attached else self.legacy.labels
 
     @property
     def error(self):

@@ -174,7 +174,7 @@ class HistoryPicker:
 class GroupMenu:
     def __init__(self, root, details, entries, hidden, individual_hidden, toggle_all, toggle_one, show_history, today_only,
                  sounds=None, quiet=lambda: False, *, show_all=None, set_quiet=None, place_group=None,
-                 shutdown=None, hotkeys=None, show_attention=None, attention_count=lambda: 0):
+                 shutdown=None, hotkeys=None, show_attention=None, attention_count=lambda: 0, show_observatory=None):
         import tkinter as tk
         from session_details import DetailsCard
         self.details, self.entries = details, entries
@@ -183,7 +183,9 @@ class GroupMenu:
         self.show_history, self.today_only = show_history, today_only
         self.show_all, self.set_quiet, self.quiet = show_all, set_quiet, quiet
         self.show_attention, self.attention_count = show_attention, attention_count
-        self.place_group, self.shutdown, self.hotkeys = place_group, shutdown, hotkeys or {}
+        self.place_group, self.shutdown, self.show_observatory = place_group, shutdown, show_observatory
+        # A callable follows shortcuts registered or recovered after startup.
+        self._hotkeys = hotkeys if callable(hotkeys) else (lambda: hotkeys or {})
         self.quiet_choice = tk.BooleanVar(master=root)
         self.summary, self.indicator_color = {}, None
         self.window = tk.Toplevel(root)
@@ -212,6 +214,10 @@ class GroupMenu:
         self.canvas.bind('<Button-3>', self.popup)
         self.window.update_idletasks()
         DetailsCard.no_activate(self)
+
+    @property
+    def hotkeys(self):
+        return self._hotkeys() or {}
 
     def refresh_indicator(self):
         self.summary = team_status(self.entries, self.hidden(), self.individual_hidden())
@@ -243,6 +249,9 @@ class GroupMenu:
         self.menu.add_separator()
         if self.show_attention:
             self.menu.add_command(label=f'Necesita tu atención… ({self.attention_count()})', command=self.show_attention)
+        if self.show_observatory:
+            self.menu.add_command(label='Observatorio de agentes', command=self.show_observatory,
+                                  accelerator=self.hotkeys.get('observatory', ''))
         self.menu.add_command(label='Mostrar avatares' if self.hidden() else 'Ocultar avatares', command=self.toggle_all,
                               accelerator=self.hotkeys.get('toggle_visibility', ''), state='normal' if self.entries else 'disabled')
         if self.show_all:

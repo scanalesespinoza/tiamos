@@ -64,7 +64,8 @@ are not certified by that walkthrough.
 | Activity from today's local Codex/Claude logs | Supported | Supported; Claude discovery scans bounded recent metadata every 30 seconds |
 | Notification sounds and volume | Windows audio | macOS `afplay`; Linux `pw-play`, `paplay`, or `aplay` required |
 | Exact terminal tab selection and automatic size/docking | Windows Terminal | GNOME source integration: GNOME Terminal tabs, focus sizing and docking; portable packages/macOS: manual tab selection |
-| Global arrow shortcuts | Supported | GNOME source integration: collision-aware native shortcuts; portable packages/macOS: use avatar menu |
+| Global shortcuts (placement, Ctrl+Alt+Enter visibility, Ctrl+Alt+F observatory) | Supported | GNOME source integration: collision-aware native shortcuts; portable packages/macOS: use avatar menu |
+| Full-screen agent observatory (rooms per directory, events, timeline) | Supported | Supported; global Ctrl+Alt+F requires the GNOME source integration, otherwise use the menus |
 | Open/resume closed sessions | Windows Terminal / console | macOS Terminal; Linux x-terminal-emulator, GNOME Terminal, Konsole, XFCE Terminal, or xterm |
 
 The POSIX implementation reads only same-user CLI processes with an attached TTY.

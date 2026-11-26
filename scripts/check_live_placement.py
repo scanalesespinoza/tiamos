@@ -27,7 +27,8 @@ def main():
             time.sleep(.1)
         raise AssertionError('Expected live placement state did not appear')
     initial = state(); original = initial['layout']
-    assert initial['hotkeys'] == {'cycle_next':'Ctrl+Alt+Page_Down', 'cycle_previous':'Ctrl+Alt+Page_Up'}
+    assert {k: initial['hotkeys'].get(k) for k in ('cycle_next', 'cycle_previous')} == \
+        {'cycle_next':'Ctrl+Alt+Page_Down', 'cycle_previous':'Ctrl+Alt+Page_Up'}
     bindings = Gio.Settings.new('org.gnome.settings-daemon.plugins.media-keys')
     def unrelated():
         return [p for p in bindings.get_strv('custom-keybindings') if '/agentlings-cycle_' not in p]

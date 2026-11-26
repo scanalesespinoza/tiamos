@@ -110,6 +110,52 @@ class LinuxDesktopTests(unittest.TestCase):
             bridge.refresh(force=True)
             self.assertEqual([c.args[0] for c in calls.call_args_list], ['Snapshot'])
 
+    def test_partial_groups_retry_only_missing_actions_and_deliver_new_events(self):
+        bridge = DesktopBridge()
+        bridge.want_shortcuts = True
+        actions = ['cycle_next', 'cycle_previous', 'toggle_visibility', 'observatory']
+        partial = {'cycle_next': 'Ctrl+Alt+Page_Down', 'cycle_previous': 'Ctrl+Alt+Page_Up',
+                   'toggle_visibility': 'Ctrl+Alt+Enter'}
+        full = dict(partial, observatory='Ctrl+Alt+F')
+        attempts = []
+        def call(method):
+            if method == 'Attach':
+                attempts.append(method)
+                labels = partial if len(attempts) == 1 else full
+                return (json.dumps({'labels': labels, 'error': None if labels is full else 'busy', 'actions': actions}),)
+            labels = partial if len(attempts) == 1 else full
+            return (json.dumps({'version': 1, 'labels': labels, 'events': ['observatory', 'toggle_visibility']}),)
+        with patch.object(bridge, 'call', side_effect=call), patch('linux_desktop.time.monotonic') as clock:
+            clock.return_value = 0
+            bridge.refresh(force=True)
+            self.assertEqual(bridge.labels, partial)
+            clock.return_value = 1
+            bridge.refresh(force=True)
+            self.assertEqual(len(attempts), 1)
+            clock.return_value = 3
+            bridge.refresh(force=True)
+            self.assertEqual(bridge.labels, full)
+            clock.return_value = 10
+            bridge.refresh(force=True)
+            self.assertEqual(len(attempts), 2, 'A complete set of shortcuts must not be re-grabbed')
+        delivered = [bridge.events.get_nowait() for _ in range(bridge.events.qsize())]
+        self.assertEqual(set(delivered), {'observatory', 'toggle_visibility'})
+
+    def test_loaded_v2_extension_gets_new_actions_through_named_shortcuts(self):
+        from linux_desktop import LinuxHotkeys
+        fake = DesktopBridge()
+        def refresh(force=False):
+            fake.attached, fake.actions = True, None
+            fake.labels = {'cycle_next': 'Ctrl+Alt+Page_Down', 'cycle_previous': 'Ctrl+Alt+Page_Up'}
+        legacy = Mock(labels={'toggle_visibility': 'Ctrl+Alt+Enter', 'observatory': 'Ctrl+Alt+F'})
+        with patch('linux_desktop.bridge', return_value=fake), patch.object(fake, 'refresh', side_effect=refresh), \
+             patch('platform_runtime.discovery_enabled', return_value=True), \
+             patch('linux_legacy_shortcuts.clear_owned'), \
+             patch('linux_legacy_shortcuts.LegacyShortcuts', return_value=legacy) as factory:
+            hotkeys = LinuxHotkeys()
+        self.assertEqual(factory.call_args.args[2], {'toggle_visibility': 'Return', 'observatory': 'f'})
+        self.assertEqual(set(hotkeys.labels), {'cycle_next', 'cycle_previous', 'toggle_visibility', 'observatory'})
+
     def test_monitor_selection_preserves_negative_origins(self):
         desktop = SimpleNamespace(refresh=lambda: {'pointer': [-100, 100],
             'monitors': [[-1600, 30, 0, 900], [0, 30, 1920, 1080]]})
