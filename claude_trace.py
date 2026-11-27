@@ -68,6 +68,7 @@ class ClaudeTrace:
         self.title = ''
         self.custom_title = False
         self.tools = {}
+        self.touched = {}
         self.seen = deque(maxlen=512)
 
     def event(self, kind, stamp, **payload):
@@ -100,6 +101,7 @@ class ClaudeTrace:
             return
         if ident:
             self.seen.append(ident)
+        self.activity.resources.set_cwd(record.get('cwd'))
         kind = record.get('type')
         message = record.get('message') or {}
         content = message.get('content', []) if isinstance(message, dict) else []
@@ -109,6 +111,9 @@ class ClaudeTrace:
             for block in results:
                 tool = block.get('tool_use_id')
                 label = self.tools.pop(tool, 'Uso de herramientas')
+                if block.get('is_error'):
+                    self.activity.resources.fail(self.touched.get(tool))
+                self.touched.pop(tool, None)
                 self.activity.add_action(label, stamp, 'error' if block.get('is_error') else 'ok', ident=tool)
                 self.activity.phase = 'Revisando resultados'
             if results or record.get('isMeta'):
@@ -122,6 +127,7 @@ class ClaudeTrace:
                 self.event('user_message', stamp, message=text)
                 self.active, self.failed, self.last_text = True, False, ''
                 self.tools.clear()
+                self.touched.clear()
         elif kind == 'assistant':
             if record.get('isApiErrorMessage'):
                 self.failed = True
@@ -138,6 +144,11 @@ class ClaudeTrace:
                     if len(self.tools) >= 256:
                         self.tools.pop(next(iter(self.tools)))
                     self.tools[block.get('id')] = label
+                    keys = self.activity.resources.tool(block.get('name', ''), block.get('input') or {}, stamp)
+                    if keys:
+                        if len(self.touched) >= 256:
+                            self.touched.pop(next(iter(self.touched)))
+                        self.touched[block.get('id')] = keys
                     self.activity.phase = label
                     self.activity.updated_at = stamp.timestamp()
                 elif block.get('type') == 'thinking':

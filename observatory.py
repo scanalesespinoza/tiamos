@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections import deque
 import math
+import os
 import time
 
 from session_activity import safe_preview, time_text
@@ -217,6 +218,177 @@ def area_totals(chats):
     return totals
 
 
+ACCESS_COLORS = {'write': '#d3a0ff', 'read': '#80bfff', 'search': '#80dce8', 'run': '#77e4c8'}
+ACCESS_LABELS = {'write': 'Escritura', 'read': 'Lectura', 'search': 'Búsqueda', 'run': 'Ejecución'}
+OUTSIDE = 'Otras rutas'
+EXTERNAL = 'Web y MCP'
+
+
+def short_path(path, home=None):
+    home = home or os.path.expanduser('~')
+    if path == home or path.startswith(home.rstrip(os.sep) + os.sep):
+        return '~' + path[len(home.rstrip(os.sep)):]
+    return path
+
+
+def dominant(counts):
+    return max(('write', 'run', 'read', 'search'), key=lambda access: (counts.get(access, 0), access == 'write'))
+
+
+def _inside(path, folder):
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def build_map(sessions, per_project=14, outside=8, external=6, isdir=None):
+    """Lay out a filesystem tree of working directories and touched resources.
+
+    ``sessions`` holds ``{'id', 'cwd', 'resources'}``. Returns ``(nodes, depth,
+    rows, anchors)``: nodes in drawing order with ``key, label, kind, depth,
+    row, parent``, the deepest column, the row count, and per session the
+    project node key plus the displayed node keys of its latest resources.
+    """
+    isdir = isdir or (lambda path: False)
+    projects = []
+    for session in sessions:
+        cwd = session.get('cwd') or ''
+        cwd = os.path.normpath(cwd) if os.path.isabs(cwd) else ''
+        if cwd and cwd not in projects:
+            projects.append(cwd)
+    merged = {}
+    for session in sessions:
+        for item in session.get('resources') or []:
+            key = item.get('path')
+            if not isinstance(key, str) or not isinstance(item.get('last_at'), (int, float)):
+                continue
+            entry = merged.setdefault(key, {'path': key, 'kind': item.get('kind', 'file'), 'last_at': 0,
+                                            'errors': 0, 'sensitive': bool(item.get('sensitive')),
+                                            'sessions': set(), 'counts': dict.fromkeys(ACCESS_COLORS, 0)})
+            entry['sessions'].add(session['id'])
+            entry['errors'] += int(item.get('errors') or 0)
+            for access in ACCESS_COLORS:
+                entry['counts'][access] += int(item.get(access) or 0)
+            if item['last_at'] >= entry['last_at']:
+                entry['last_at'], entry['last_access'] = item['last_at'], item.get('last_access', 'read')
+    owners = {project: [] for project in projects}
+    loose, services = [], []
+    for entry in merged.values():
+        if entry['kind'] in ('web', 'mcp'):
+            services.append(entry)
+            continue
+        owner = max((project for project in projects if _inside(entry['path'], project)), key=len, default=None)
+        (owners[owner] if owner else loose).append(entry)
+    if len(projects) > 1:
+        root = os.path.commonpath(projects)
+    elif projects:
+        root = os.path.dirname(projects[0]) or projects[0]
+    else:
+        root = ''
+    nodes, index = [], {}
+
+    def add(key, label, kind, depth, parent, entry=None, **extra):
+        node = {'key': key, 'label': label, 'kind': kind, 'depth': depth, 'parent': parent, 'row': 0.0,
+                'children': [], 'last_at': 0, 'errors': 0, 'sessions': set(), 'sensitive': False,
+                'counts': dict.fromkeys(ACCESS_COLORS, 0), 'hidden': 0, 'path': key, **extra}
+        if entry:
+            node.update(last_at=entry['last_at'], errors=entry['errors'], sessions=set(entry['sessions']),
+                        sensitive=entry['sensitive'], counts=dict(entry['counts']),
+                        last_access=entry.get('last_access', 'read'))
+        nodes.append(node)
+        index[key] = node
+        if parent is not None:
+            index[parent]['children'].append(key)
+        return node
+
+    def tree(entries, top, base, depth, limit, label_path, merge_files=False):
+        chosen = sorted(entries, key=lambda entry: entry['last_at'], reverse=True)
+        index[top]['hidden'] = max(0, len(chosen) - limit)
+        trie = {}
+        for entry in chosen[:limit]:
+            if entry['path'] == base:
+                node = index[top]
+                node.update(last_at=max(node['last_at'], entry['last_at']), errors=node['errors'] + entry['errors'],
+                            last_access=entry.get('last_access', 'read'))
+                node['sessions'] |= entry['sessions']
+                for access, value in entry['counts'].items():
+                    node['counts'][access] += value
+                continue
+            relative = os.path.relpath(entry['path'], base) if base else entry['path'].lstrip(os.sep)
+            cursor = trie
+            for part in relative.split(os.sep):
+                cursor = cursor.setdefault(part, {})
+            cursor[''] = entry
+
+        def walk(branch, parent, path, level):
+            for name in sorted(branch, key=lambda part: (not any(k for k in branch[part] if k), part.lower())):
+                if name == '':
+                    continue
+                child, label, full = branch[name], name, os.path.join(path, name)
+                # Collapse chains of directories that hold only one directory.
+                while '' not in child and len(child) == 1:
+                    (only, grand), = child.items()
+                    if '' in grand and len(grand) == 1 and not merge_files:
+                        break
+                    label, full, child = label + os.sep + only, os.path.join(full, only), grand
+                entry = child.get('')
+                folder = any(key for key in child if key) or (entry and (entry.get('last_access') == 'search'
+                                                                          or isdir(full)))
+                add(full, label_path(full, label, parent), 'dir' if folder else 'file', level, parent, entry)
+                walk(child, full, full, level + 1)
+
+        walk(trie, top, base, depth + 1)
+
+    if root or projects:
+        add('root:' + root, short_path(root) if root else NO_PROJECT, 'root', 0, None)
+    for project in projects:
+        label = os.path.relpath(project, root) if root and project != root else os.path.basename(project) or project
+        add(project, label, 'project', 1, 'root:' + root)
+        tree(owners[project], project, project, 1, per_project, lambda full, label, parent: label)
+    if loose:
+        top = add('outside:', OUTSIDE, 'group', 1 if nodes else 0, 'root:' + root if nodes else None)
+        tree(loose, top['key'], os.sep, top['depth'], outside,
+             lambda full, label, parent: short_path(full) if parent == top['key'] else label, merge_files=True)
+    if services:
+        top = add('services:', EXTERNAL, 'group', 1 if nodes else 0, 'root:' + root if nodes else None)
+        chosen = sorted(services, key=lambda entry: entry['last_at'], reverse=True)
+        top['hidden'] = max(0, len(chosen) - external)
+        for entry in chosen[:external]:
+            add(entry['path'], entry['path'].split(':', 1)[1], entry['kind'], top['depth'] + 1, top['key'], entry)
+    # Tidy layout: leaves take consecutive rows, parents center on children.
+    rows = 0
+    order = []
+
+    def place(key):
+        nonlocal rows
+        node = index[key]
+        order.append(node)
+        if node['children']:
+            for child in node['children']:
+                place(child)
+            first, last = index[node['children'][0]], index[node['children'][-1]]
+            node['row'] = (first['row'] + last['row']) / 2
+        else:
+            node['row'] = rows
+            rows += 1
+
+    for node in [node for node in nodes if node['parent'] is None]:
+        place(node['key'])
+    anchors = {}
+    for session in sessions:
+        cwd = os.path.normpath(session['cwd']) if os.path.isabs(session.get('cwd') or '') else ''
+        trail = []
+        for item in sorted(session.get('resources') or [], key=lambda item: item.get('last_at') or 0, reverse=True):
+            key = item.get('path')
+            while isinstance(key, str) and key not in index and key not in (os.sep, ''):
+                parent = os.path.dirname(key)
+                key = parent if parent != key else ''
+            if key in index and key not in trail and key != cwd:
+                trail.append(key)
+            if len(trail) >= 4:
+                break
+        anchors[session['id']] = {'project': cwd if cwd in index else None, 'trail': trail}
+    return order, max((node['depth'] for node in nodes), default=0), rows, anchors
+
+
 BG = '#0f141d'
 PANEL = '#161d29'
 CARD = '#1c2534'
@@ -284,13 +456,18 @@ class ObservatoryWindow:
         self.feed = EventFeed()
         self.window = None
         self.fullscreen = True
+        self.view = None
         self.selected = None
+        self.selected_node = None
+        self.tabs = []
+        self.folders = {}
         self.sprites = {}
         self.animated = []
         self.pulsing = []
         self.hits = []
         self.dirty = True
         self.feed_version = -1
+        self.map_index = {}
         self.detail_signature = None
         self.scroll = 0
 
@@ -302,8 +479,19 @@ class ObservatoryWindow:
     def visible(self):
         return self.window is not None and self.window.state() != 'withdrawn'
 
+    def current_view(self):
+        # Full screen favors the rooms overview; the window favors the map.
+        return self.view or ('rooms' if self.fullscreen else 'map')
+
+    def toggle_view(self, _event=None):
+        self.view = 'map' if self.current_view() == 'rooms' else 'rooms'
+        self.scroll = 0
+        self.dirty = True
+        return 'break'
+
     def status(self):
         return {'visible': self.visible(), 'fullscreen': self.fullscreen if self.visible() else False,
+                'view': self.current_view() if self.visible() else None,
                 'selected': self.selected, 'events': len(self.feed.events)}
 
     def conditions(self, now):
@@ -338,6 +526,8 @@ class ObservatoryWindow:
 
     def toggle_fullscreen(self, _event=None):
         self.fullscreen = not self.fullscreen
+        self.view = None
+        self.scroll = 0
         self._apply_mode()
         self.dirty = True
         return 'break'
@@ -378,7 +568,7 @@ class ObservatoryWindow:
         side.rowconfigure(3, weight=1)
         side.columnconfigure(0, weight=1)
         title = dict(bg=PANEL, fg=MUTED, font=(FONT, 9, 'bold'), anchor='w', padx=12)
-        tk.Label(side, text='SESIÓN SELECCIONADA', **title).grid(row=0, column=0, sticky='ew', pady=(10, 2))
+        tk.Label(side, text='SELECCIÓN', **title).grid(row=0, column=0, sticky='ew', pady=(10, 2))
         text = dict(bg=PANEL, fg=TEXT, relief='flat', borderwidth=0, highlightthickness=0, wrap='word',
                     padx=12, pady=4, cursor='arrow', font=(FONT, 10))
         self.detail = tk.Text(side, height=17, **text)
@@ -399,6 +589,9 @@ class ObservatoryWindow:
         for sequence in ('<Escape>', '<Control-Alt-f>', '<Control-Alt-F>'):
             window.bind(sequence, lambda _event: self.hide())
         window.bind('<F11>', self.toggle_fullscreen)
+        for sequence in ('<m>', '<M>'):
+            window.bind(sequence, self.toggle_view)
+        self.header.bind('<Button-1>', self._header_click)
         self.body.bind('<Configure>', lambda _event: self._mark())
         self.timeline.bind('<Configure>', lambda _event: self._mark())
         self.body.bind('<Button-1>', lambda event: self._click(event, False))
@@ -424,11 +617,21 @@ class ObservatoryWindow:
                 return ident
         return None
 
+    def _header_click(self, event):
+        for x1, y1, x2, y2, view in self.tabs:
+            if x1 <= event.x <= x2 and y1 <= event.y <= y2 and view != self.current_view():
+                self.toggle_view()
+
     def _click(self, event, double):
         ident = self._hit(event)
+        if isinstance(ident, tuple):
+            self.selected_node = ident[1]
+            self.dirty = True
+            return
         if ident is None or ident not in self.entries:
             return
         self.selected = ident
+        self.selected_node = None
         self.dirty = True
         if double:
             self.hide()
@@ -436,7 +639,7 @@ class ObservatoryWindow:
 
     def _context(self, event):
         ident = self._hit(event)
-        if ident is None or ident not in self.entries:
+        if isinstance(ident, tuple) or ident is None or ident not in self.entries:
             return
         self.selected = ident
         self.dirty = True
@@ -479,7 +682,10 @@ class ObservatoryWindow:
             self.selected = ranked[0] if ranked else None
         self.pulsing = []
         self._header(conditions, now)
-        self._rooms(conditions, now, number)
+        if self.current_view() == 'map':
+            self._map(conditions, now, number)
+        else:
+            self._rooms(conditions, now, number)
         self._timeline(conditions, now)
         self._detail(conditions, now)
         self._events()
@@ -491,7 +697,7 @@ class ObservatoryWindow:
         canvas.create_text(24, 26, text='tiamos · Observatorio de agentes', anchor='w', fill=TEXT,
                            font=(FONT, 18, 'bold'))
         hotkeys = self.hotkeys() or {}
-        hints = ['Esc cerrar', 'F11 ventana / pantalla completa', 'Doble clic: ir a la terminal',
+        hints = ['Esc cerrar', 'F11 ventana / pantalla completa', 'M salas / mapa', 'Doble clic: ir a la terminal',
                  'Clic derecho: acciones']
         if hotkeys.get('observatory'):
             hints.insert(1, hotkeys['observatory'] + ' alternar')
@@ -512,7 +718,7 @@ class ObservatoryWindow:
                 continue
             label = f'{SEVERITY_LABELS[severity]} {counts[severity]}'
             chip_width = 34 + font(9, 'bold').measure(label)
-            if x + chip_width > width - 150:
+            if x + chip_width > width - 24 - font(18, 'bold').measure('00:00:00') - 300:
                 break
             color = SEVERITY_COLORS[severity]
             chip = round_rect(canvas, x, 12, x + chip_width, 40, 12, fill=CARD,
@@ -523,12 +729,25 @@ class ObservatoryWindow:
             if severity == 'intervention' and counts[severity]:
                 self.pulsing.append((canvas, chip, (color, '#ffffff')))
             x += chip_width + 8
+        self.tabs = []
+        tab_x = width - 24 - font(18, 'bold').measure('00:00:00') - 24
+        for view, label in reversed((('rooms', 'Salas'), ('map', 'Mapa de archivos'))):
+            tab_width = font(9, 'bold').measure(label) + 24
+            tab_x -= tab_width
+            active = view == self.current_view()
+            round_rect(canvas, tab_x, 12, tab_x + tab_width, 40, 12, fill='#2b3a52' if active else CARD,
+                       outline='#77e4c8' if active else '#2a3546', width=2)
+            canvas.create_text(tab_x + tab_width / 2, 26, text=label, font=(FONT, 9, 'bold'),
+                               fill=TEXT if active else MUTED)
+            self.tabs.append((tab_x, 12, tab_x + tab_width, 40, view))
+            tab_x -= 6
+        self.chip_limit = tab_x
         canvas.create_line(16, 84, width - 16, 84, fill='#243044')
 
-    def _sprite(self, ident, entry, visual, compact):
+    def _sprite(self, ident, entry, visual, compact, size=None):
         from avatar_personality import render_frames
         from PIL import Image, ImageTk
-        size = (88, 57) if compact else (120, 78)
+        size = size or ((88, 57) if compact else (120, 78))
         key = (ident, visual, entry.get('accent'), entry.get('accessory'), size)
         if key not in self.sprites:
             if len(self.sprites) > 240:
@@ -709,6 +928,239 @@ class ObservatoryWindow:
             canvas.create_rectangle(x + 12, y + height - 8, x + 12 + (width - 24) * min(1, progress), y + height - 5,
                                     fill=entry.get('accent', '#77e4c8'), outline='')
 
+    def _isdir(self, path):
+        if path not in self.folders:
+            if len(self.folders) > 4000:
+                self.folders.clear()
+            try:
+                self.folders[path] = os.path.isdir(path)
+            except (OSError, ValueError):
+                self.folders[path] = False
+        return self.folders[path]
+
+    def _glyph(self, canvas, node, x, y, color, now):
+        kind = node['kind']
+        if kind in ('root', 'project', 'group', 'dir'):
+            w, h = {'root': (20, 15), 'project': (20, 15), 'group': (16, 12), 'dir': (15, 11)}[kind]
+            fill = {'root': '#3a4860', 'group': ''}.get(kind, color)
+            outline = MUTED if kind == 'group' else ''
+            canvas.create_rectangle(x - w / 2, y - h / 2 - 2, x - w / 2 + w * .45, y - h / 2 + 1, fill=fill or BG,
+                                    outline=outline, dash=(2, 2) if kind == 'group' else None)
+            canvas.create_rectangle(x - w / 2, y - h / 2 + 1, x + w / 2, y + h / 2, fill=fill or BG, outline=outline,
+                                    dash=(2, 2) if kind == 'group' else None)
+        elif kind == 'web':
+            canvas.create_oval(x - 7, y - 7, x + 7, y + 7, outline=color, width=2)
+            canvas.create_line(x - 7, y, x + 7, y, fill=color)
+            canvas.create_oval(x - 3, y - 7, x + 3, y + 7, outline=color)
+        elif kind == 'mcp':
+            canvas.create_polygon(x - 7, y, x - 3, y - 7, x + 3, y - 7, x + 7, y, x + 3, y + 7, x - 3, y + 7,
+                                  fill=color, outline='')
+        else:
+            canvas.create_polygon(x - 6, y - 8, x + 2, y - 8, x + 6, y - 4, x + 6, y + 8, x - 6, y + 8,
+                                  fill=color, outline='')
+            canvas.create_polygon(x + 2, y - 8, x + 2, y - 4, x + 6, y - 4, fill=blend(color, '#000000', .55),
+                                  outline='')
+        if node['errors']:
+            canvas.create_oval(x - 11, y - 11, x + 11, y + 11, outline=EVENT_COLORS['error'], width=2)
+        if node['sensitive']:
+            canvas.create_rectangle(x + 5, y + 1, x + 12, y + 7, fill='#f0bd75', outline='')
+            canvas.create_arc(x + 6, y - 3, x + 11, y + 4, start=0, extent=180, style='arc', outline='#f0bd75', width=2)
+
+    def _map(self, conditions, now, number):
+        from avatar_personality import visual_state
+        canvas = self.body
+        canvas.delete('all')
+        self.animated, self.hits = [], []
+        width, height = max(canvas.winfo_width(), 500), max(canvas.winfo_height(), 300)
+        sessions = []
+        for ident in conditions:
+            chat = self.entries[ident].get('chat') or {}
+            sessions.append({'id': ident, 'cwd': chat.get('cwd') or '',
+                             'resources': (chat.get('activity') or {}).get('resources') or []})
+        nodes, depth, rows, anchors = build_map(sessions, per_project=16 if len(sessions) < 4 else 10,
+                                                isdir=self._isdir)
+        self.map_index = {node['key']: node for node in nodes}
+        if self.selected_node not in self.map_index:
+            self.selected_node = None
+        top = 44 - self.scroll
+        lx = 12
+        for label, color in [(ACCESS_LABELS[access], ACCESS_COLORS[access]) for access in ACCESS_COLORS]:
+            canvas.create_rectangle(lx, top - 34, lx + 9, top - 25, fill=color, outline='')
+            canvas.create_text(lx + 14, top - 30, text=label, anchor='w', fill=MUTED, font=(FONT, 8))
+            lx += 30 + font(8).measure(label)
+        canvas.create_oval(lx, top - 36, lx + 12, top - 24, outline=EVENT_COLORS['error'], width=2)
+        canvas.create_text(lx + 17, top - 30, text='Con errores', anchor='w', fill=MUTED, font=(FONT, 8))
+        lx += 34 + font(8).measure('Con errores')
+        canvas.create_rectangle(lx, top - 31, lx + 7, top - 25, fill='#f0bd75', outline='')
+        canvas.create_text(lx + 12, top - 30, text='Posible secreto', anchor='w', fill=MUTED, font=(FONT, 8))
+        lx += 30 + font(8).measure('Posible secreto')
+        canvas.create_line(lx, top - 30, lx + 22, top - 30, fill=MUTED, dash=(4, 3), width=2)
+        canvas.create_text(lx + 28, top - 30, text='Últimos recursos de cada agente · los más recientes se ven más intensos',
+                           anchor='w', fill=MUTED, font=(FONT, 8))
+        if not nodes:
+            canvas.create_text(width // 2, top + 120, fill=MUTED, font=(FONT, 12), justify='center',
+                               text='Aún no hay directorios ni recursos observados.\n'
+                                    'El mapa se llena a medida que los agentes leen, buscan, ejecutan o editan.')
+            return
+        # The common root is a caption, not a column: its width goes to names.
+        root = next((node for node in nodes if node['kind'] == 'root'), None)
+        drawn = [node for node in nodes if node['kind'] != 'root']
+        base = min(node['depth'] for node in drawn) if drawn else 0
+        gutter, row_height = 130, 25
+        levels = max(1, depth - base)
+        column = max(130, min(260, (width - gutter - 290) / levels))
+        if root:
+            self._glyph(canvas, root, gutter + 10, top + 2, '#3a4860', now)
+            canvas.create_text(gutter + 26, top + 2, anchor='w', fill=MUTED, font=(FONT, 9, 'bold'),
+                               text=fit('Raíz común · ' + root['label'], width - gutter - 60, 9, 'bold'))
+        position = {node['key']: (gutter + 20 + (node['depth'] - base) * column, top + 34 + node['row'] * row_height)
+                    for node in drawn}
+        labels = {}
+        for node in drawn:
+            weight = 'bold' if node['kind'] in ('project', 'group') else 'normal'
+            size = 10 if node['kind'] == 'project' else 9
+            name = node['label'] + (f"  +{node['hidden']}" if node['hidden'] and node['children'] else '')
+            text = fit(name, column - 44 if node['children'] else 250, size, weight)
+            labels[node['key']] = (text, size, weight, font(size, weight).measure(text))
+        # Edges first, so nodes and trails draw above them. They leave a parent
+        # after its name, so they never strike through it.
+        for node in drawn:
+            if node['parent'] not in position:
+                continue
+            px, py = position[node['parent']]
+            px += 20 + labels[node['parent']][3]
+            x, y = position[node['key']]
+            middle = (px + x) / 2
+            recent = node['last_at'] and now - node['last_at'] < 120
+            canvas.create_line(px, py, middle, py, middle, y, x - 14, y, smooth=True,
+                               fill='#4a628a' if recent else '#2a3750', width=2 if recent else 1)
+        severity = {}
+        for ident, anchor in anchors.items():
+            if anchor['project']:
+                rank = SEVERITIES.index(conditions[ident][1])
+                severity[anchor['project']] = min(severity.get(anchor['project'], rank), rank)
+        # Agents in the left gutter, as close as possible to their directory.
+        placed = []
+        cursor = top - 4
+        for ident in sorted(anchors, key=lambda key: (position.get(anchors[key]['project'], (0, 1e9))[1], key)):
+            anchor = anchors[ident]
+            target = position.get(anchor['project'])
+            y = max(cursor, (target[1] - 26) if target else cursor)
+            cursor = y + 56
+            placed.append((ident, y))
+        for ident, y in placed:
+            entry = self.entries[ident]
+            chat = dict(entry.get('chat') or {}, unavailable=entry.get('unavailable'))
+            code, severity_name, _reason = conditions[ident]
+            color = CONDITION_COLORS.get(code, SEVERITY_COLORS[severity_name])
+            accent = entry.get('accent', '#77e4c8')
+            anchor = anchors[ident]
+            selected = ident == self.selected
+            for index, key in enumerate(anchor['trail'] if selected else anchor['trail'][:1]):
+                if key not in position:
+                    continue
+                tx, ty = position[key]
+                canvas.create_line(84, y + 20, (84 + tx) / 2, ty, tx - 14, ty, smooth=True, dash=(5, 4),
+                                   fill=blend(accent, PANEL, 1 if index == 0 else .55), width=2 if selected else 1,
+                                   arrow='last', arrowshape=(8, 9, 3))
+            if anchor['project'] in position:
+                tx, ty = position[anchor['project']]
+                canvas.create_line(84, y + 20, tx - 14, ty, fill=blend(accent, PANEL, .8), width=2)
+        for node in drawn:
+            x, y = position[node['key']]
+            kind = node['kind']
+            age = now - node['last_at'] if node['last_at'] else None
+            if kind == 'project':
+                color = SEVERITY_COLORS[SEVERITIES[severity[node['key']]]] if node['key'] in severity else '#5b6b85'
+            elif kind in ('dir', 'group', 'root'):
+                color = blend(ACCESS_COLORS[node.get('last_access', 'read')], PANEL, .55) if age is not None else '#4d5b74'
+            else:
+                strength = 1 if age is None or age < 60 else max(.4, 1 - (age - 60) / 1800)
+                color = blend(ACCESS_COLORS[dominant(node['counts'])], PANEL, strength)
+            text, size, weight, text_width = labels[node['key']]
+            extra = []
+            total = sum(node['counts'].values())
+            if total and kind != 'group' and not node['children']:
+                extra.append(f'×{total}')
+            if age is not None and age < 600:
+                extra.append('hace ' + time_text(age))
+            if node['hidden']:
+                extra.append(f'+{node["hidden"]} más')
+            extra = ' · '.join(extra) if not node['children'] else ''
+            extra_width = font(8).measure(extra) + 6 if extra else 0
+            if node['key'] == self.selected_node:
+                round_rect(canvas, x - 16, y - 12, x + 26 + text_width + extra_width, y + 12, 8, fill='#2b3a52',
+                           outline='#ffffff')
+            # A backing strip keeps names readable where trails pass under them.
+            canvas.create_rectangle(x + 13, y - 8, x + 19 + text_width, y + 8, fill=PANEL, outline='')
+            self._glyph(canvas, node, x, y, color, now)
+            canvas.create_text(x + 16, y, text=text, anchor='w', font=(FONT, size, weight),
+                               fill=TEXT if kind in ('root', 'project', 'file', 'web', 'mcp') or age is not None else MUTED)
+            if extra:
+                canvas.create_text(x + 22 + text_width, y, text=extra, anchor='w', fill=MUTED, font=(FONT, 8))
+            self.hits.append((x - 14, y - 12 + self.scroll, x + 26 + text_width + extra_width, y + 12 + self.scroll,
+                              ('node', node['key'])))
+            if age is not None and age < 20 and kind not in ('root', 'group'):
+                ring = canvas.create_oval(x - 14, y - 14, x + 14, y + 14, outline=color, width=2)
+                self.pulsing.append((canvas, ring, (color, PANEL)))
+        for ident, y in placed:
+            entry = self.entries[ident]
+            chat = dict(entry.get('chat') or {}, unavailable=entry.get('unavailable'))
+            code, severity_name, _reason = conditions[ident]
+            color = CONDITION_COLORS.get(code, SEVERITY_COLORS[severity_name])
+            accent = entry.get('accent', '#77e4c8')
+            anchor = anchors[ident]
+            selected = ident == self.selected
+            if selected:
+                round_rect(canvas, 4, y - 4, 92, y + 56, 10, fill='', outline='#ffffff', width=2)
+            card = round_rect(canvas, 8, y, 88, y + 52, 10, fill=CARD, outline=color, width=2)
+            if severity_name == 'intervention':
+                self.pulsing.append((canvas, card, (color, '#ffffff')))
+            frames = self._sprite(ident, entry, visual_state(chat, unavailable=bool(chat.get('unavailable'))),
+                                  True, size=(64, 42))
+            moving = severity_name in ('active', 'problem', 'intervention')
+            image = canvas.create_image(16, y + 2, image=frames[(number // 2) % 8 if moving else 0], anchor='nw')
+            self.animated.append((image, frames, moving))
+            canvas.create_text(48, y + 46, text=fit(safe_preview(chat.get('title') or ident[-8:], 40), 76, 7),
+                               fill=TEXT, font=(FONT, 7))
+            self.hits.append((8, y + self.scroll, 88, y + 52 + self.scroll, ident))
+        bottom = max([top + 34 + rows * row_height] + [y + 60 for _ident, y in placed])
+        limit = max(0, bottom + self.scroll - height + 16)
+        if self.scroll > limit:
+            self.scroll = limit
+            self.dirty = True
+        if self.scroll < limit:
+            label = '▼ Más recursos abajo · usa la rueda del mouse'
+            hint_width = font(9, 'bold').measure(label) + 28
+            round_rect(canvas, (width - hint_width) // 2, height - 34, (width + hint_width) // 2, height - 8, 12,
+                       fill='#243044', outline='')
+            canvas.create_text(width // 2, height - 21, text=label, fill=TEXT, font=(FONT, 9, 'bold'))
+
+    def _node_detail(self, node, now):
+        kinds = {'root': 'Raíz común', 'project': 'Directorio de trabajo', 'group': 'Grupo', 'dir': 'Directorio',
+                 'file': 'Archivo', 'web': 'Sitio web', 'mcp': 'Servidor MCP'}
+        name = node['path'].split(':', 1)[1] if node['kind'] in ('web', 'mcp') else short_path(node['path'])
+        chunks = [(fit(node['label'], 360, 12, 'bold') + '\n', 'heading'), (kinds.get(node['kind'], '') + '\n', 'muted'),
+                  ('RUTA\n', 'label'), (name + '\n', ())]
+        counts = [f"{ACCESS_LABELS[access]}: {value}" for access, value in node['counts'].items() if value]
+        if counts:
+            chunks += [('ACCESOS OBSERVADOS\n', 'label'), (' · '.join(counts) + '\n', ())]
+        if node['errors']:
+            chunks += [(f"{node['errors']} con error\n", 'c-error')]
+        if node['last_at']:
+            chunks += [('ÚLTIMO ACCESO\n', 'label'),
+                       (f"{ACCESS_LABELS.get(node.get('last_access'), '')} · hace {time_text(now - node['last_at'])}\n", ())]
+        if node['sessions']:
+            titles = [safe_preview((self.entries.get(ident, {}).get('chat') or {}).get('title') or ident[-8:], 60)
+                      for ident in sorted(node['sessions'])]
+            chunks += [('AGENTES\n', 'label'), ('\n'.join(titles) + '\n', ())]
+        if node['sensitive']:
+            chunks += [('El nombre sugiere un archivo con secretos. tiamos solo registra que se accedió, nunca su contenido.\n',
+                        'c-warn')]
+        if node['hidden']:
+            chunks += [(f"{node['hidden']} recursos menos recientes no se dibujan.\n", 'muted')]
+        return chunks
+
     def _timeline(self, conditions, now):
         canvas = self.timeline
         canvas.delete('all')
@@ -776,7 +1228,11 @@ class ObservatoryWindow:
     def _detail(self, conditions, now):
         from session_details import details_text
         ident = self.selected
-        if ident not in self.entries:
+        node = getattr(self, 'map_index', {}).get(self.selected_node) if self.current_view() == 'map' else None
+        if node:
+            chunks = self._node_detail(node, now)
+            signature = ('node', node['key'], node['last_at'], node['errors'], int(now // 10))
+        elif ident not in self.entries:
             signature = None
             chunks = [('Sin sesiones observadas.', 'muted')]
         else:

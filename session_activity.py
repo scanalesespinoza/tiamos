@@ -1,10 +1,12 @@
 """Bounded, privacy-conscious summaries of observable session events."""
 from collections import deque
 import json
+import os
 import re
 import unicodedata
 from session_metrics import SessionMetrics
 from session_verification import VerificationEvidence
+from session_resources import ResourceLog, command_paths, patch_paths
 
 
 def text_content(content):
@@ -98,6 +100,7 @@ class Activity:
         self.last_result = ''
         self.metrics = SessionMetrics()
         self.verification = VerificationEvidence()
+        self.resources = ResourceLog()
 
     def add_action(self, label, stamp, outcome='info', ident=None):
         if ident and ident in self.seen:
@@ -116,6 +119,8 @@ class Activity:
         payload = record.get('payload', {})
         kind = record.get('type')
         event = payload.get('type')
+        if kind in ('session_meta', 'turn_context'):
+            self.resources.set_cwd(payload.get('cwd'))
         if kind == 'event_msg':
             turn = payload.get('turn_id') or payload.get('task_id')
             if event == 'task_started':
@@ -180,6 +185,7 @@ class Activity:
                     reported_error = isinstance(result, dict) and result.get('isError') is True
                     failed = reported_error or (code is not None and code != 0) or str(item.get('status', '')).lower() in {'failed', 'error'}
                     outcome = 'error' if failed else 'ok' if code == 0 or str(item.get('status', '')).lower() == 'completed' else 'info'
+                    self.observe_resources(item, stamp, outcome)
                     self.add_action(label, stamp, outcome, item.get('id'))
                     self.phase = 'Revisando resultados'
         elif kind == 'response_item':
@@ -190,12 +196,39 @@ class Activity:
                 except (ValueError, TypeError):
                     parsed = None
                 command = parsed.get('cmd', parsed.get('command', '')) if isinstance(parsed, dict) else arguments
+                name = payload.get('name', '')
+                if name == 'apply_patch':
+                    self.resources.paths(patch_paths(parsed.get('input', '') if isinstance(parsed, dict) else arguments,
+                                                     self.resources.cwd), stamp)
+                elif isinstance(parsed, dict):
+                    self.resources.tool(name, parsed, stamp)
                 self.phase = category(command, payload.get('name', ''))
                 self.updated_at = stamp.timestamp()
             elif event == 'reasoning':
                 # Observe only the event type, never reasoning text or summaries.
                 self.phase = 'Analizando'
                 self.updated_at = stamp.timestamp()
+
+    def observe_resources(self, item, stamp, outcome):
+        kind = item.get('type')
+        if kind == 'CommandExecution':
+            workdir = item.get('cwd') or self.resources.cwd
+            pairs = command_paths(item.get('command', ''), workdir)
+            for parsed in item.get('parsed_cmd') or []:
+                if isinstance(parsed, dict) and parsed.get('type') in ('read', 'list_files', 'search') and parsed.get('path'):
+                    path = parsed['path'] if os.path.isabs(str(parsed['path'])) else os.path.join(workdir or '', str(parsed['path']))
+                    if os.path.isabs(path):
+                        pairs.append((os.path.normpath(path), 'read' if parsed['type'] == 'read' else 'search'))
+            self.resources.paths(pairs, stamp, outcome)
+        elif kind == 'FileChange' and isinstance(item.get('changes'), (dict, list)):
+            changes = item['changes']
+            names = changes.keys() if isinstance(changes, dict) else [c.get('path') for c in changes if isinstance(c, dict)]
+            base = self.resources.cwd
+            self.resources.paths([(os.path.normpath(name if os.path.isabs(name) else os.path.join(base or '', name)), 'write')
+                                  for name in names if isinstance(name, str) and (os.path.isabs(name) or base)][:32],
+                                 stamp, outcome)
+        elif kind == 'McpToolCall' and item.get('server'):
+            self.resources.tool('mcp__' + str(item['server']) + '__' + str(item.get('tool', '')), {}, stamp, outcome=outcome)
 
     def summary(self):
         return {'objective': self.objective, 'progress': self.progress, 'final': self.final,
@@ -204,4 +237,5 @@ class Activity:
             'last_error_at': self.last_error_at, 'last_interrupted_at': self.last_interrupted_at,
             'last_result': self.last_result, 'stats': self.metrics.summary(),
             'verification': self.verification.summary(),
-            'updated_at': self.updated_at, 'action_count': self.count, 'actions': list(self.actions)}
+            'updated_at': self.updated_at, 'action_count': self.count, 'actions': list(self.actions),
+            'resources': self.resources.summary()}

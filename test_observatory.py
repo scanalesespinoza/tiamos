@@ -1,6 +1,7 @@
 import unittest
 
-from observatory import EventFeed, QUIET_AFTER, area_totals, blend, condition, group_by_project, layout_rooms
+from observatory import (EventFeed, QUIET_AFTER, area_totals, blend, build_map, condition, group_by_project,
+                         layout_rooms, short_path)
 
 
 def chat(ident='a', state='working', phase='Edición de archivos', actions=(), live=True, **activity):
@@ -62,6 +63,52 @@ class LayoutTests(unittest.TestCase):
         totals = area_totals([{'activity': {'stats': stats}}, {}])
         self.assertEqual(totals['editing'], 3)
         self.assertEqual(totals['validation'], 0)
+
+
+def resource(path, access, at, **extra):
+    return dict(path=path, last_access=access, last_at=at, **{access: 1}, **extra)
+
+
+class FilesystemMapTests(unittest.TestCase):
+    def test_tree_groups_projects_outside_paths_and_services(self):
+        sessions = [{'id': 'a', 'cwd': '/w/git/one', 'resources': [
+                        resource('/w/git/one/src/app/main.py', 'write', 50),
+                        resource('/w/git/one/README.md', 'read', 40),
+                        resource('/w/git/two/shared.py', 'read', 45),
+                        resource('/etc/hosts', 'read', 30),
+                        resource('web:example.com', 'read', 20, kind='web')]},
+                    {'id': 'b', 'cwd': '/w/git/two', 'resources': [resource('/w/git/one/README.md', 'read', 60)]}]
+        nodes, depth, rows, anchors = build_map(sessions)
+        index = {node['key']: node for node in nodes}
+        self.assertEqual(index['root:/w/git']['label'], '/w/git')
+        self.assertEqual(index['/w/git/one/src/app']['label'], 'src/app', 'Single-child chains collapse')
+        self.assertEqual(index['/w/git/one/src/app/main.py']['kind'], 'file')
+        self.assertEqual(index['/w/git/two/shared.py']['parent'], '/w/git/two', 'Resources belong to their project')
+        self.assertEqual(index['/w/git/one/README.md']['sessions'], {'a', 'b'})
+        self.assertEqual(index['/etc/hosts']['parent'], 'outside:')
+        self.assertEqual(index['/etc/hosts']['label'], '/etc/hosts')
+        self.assertEqual(index['web:example.com']['parent'], 'services:')
+        self.assertEqual(anchors['b'], {'project': '/w/git/two', 'trail': ['/w/git/one/README.md']})
+        self.assertEqual(anchors['a']['trail'][0], '/w/git/one/src/app/main.py')
+        self.assertEqual(rows, len([node for node in nodes if not node['children']]))
+        for node in nodes:
+            if node['children']:
+                rows_of = [index[child]['row'] for child in node['children']]
+                self.assertTrue(min(rows_of) <= node['row'] <= max(rows_of))
+
+    def test_older_resources_beyond_the_limit_are_counted_not_drawn(self):
+        items = [resource(f'/w/p/f{index}.py', 'read', index) for index in range(20)]
+        nodes, _depth, _rows, anchors = build_map([{'id': 'a', 'cwd': '/w/p', 'resources': items}], per_project=5)
+        index = {node['key']: node for node in nodes}
+        self.assertEqual(index['/w/p']['hidden'], 15)
+        self.assertIn('/w/p/f19.py', index)
+        self.assertNotIn('/w/p/f0.py', index)
+        self.assertEqual(anchors['a']['trail'][0], '/w/p/f19.py')
+
+    def test_empty_and_short_paths(self):
+        self.assertEqual(build_map([{'id': 'a', 'cwd': '', 'resources': []}])[0], [])
+        self.assertEqual(short_path('/home/u/w/x', home='/home/u'), '~/w/x')
+        self.assertEqual(short_path('/srv/x', home='/home/u'), '/srv/x')
 
 
 class EventFeedTests(unittest.TestCase):

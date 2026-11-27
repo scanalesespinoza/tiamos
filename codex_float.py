@@ -146,6 +146,7 @@ class Reader:
                 chat['provider'] = 'codex'
                 chat['terminal'] = terminal
                 chat['project'] = safe_preview(str(cwd).replace('\\', '/').rstrip('/').rsplit('/', 1)[-1], 60)
+                chat['cwd'] = str(cwd or '')
                 chat['activity'] = trace.activity.summary()
             result.append(chat)
         self.traces = {key: trace for key, trace in self.traces.items() if key in seen}

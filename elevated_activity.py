@@ -13,6 +13,12 @@ import sqlite3
 
 from claude_trace import ClaudeTrace, valid_session
 from session_activity import safe_preview, text_content
+
+
+def without_resources(summary):
+    # Root sessions' file paths never cross the privilege boundary.
+    summary.pop('resources', None)
+    return summary
 from session_trace import Trace
 
 
@@ -98,7 +104,7 @@ class CodexActivity:
                 record['chat'] = {'id': ident, 'title': safe_preview(title or 'Codex', 100),
                     'project': safe_preview(Path(cwd).name, 60),
                     'state': 'working' if trace.active else 'sleeping',
-                    'activity': trace.activity.summary()}
+                    'activity': without_resources(trace.activity.summary())}
         self.messages = {k:v for k,v in self.messages.items() if k in metadata}
         live = {r.get('chat', {}).get('id') for r in records}
         self.traces = {k:v for k,v in self.traces.items() if k in live}
@@ -149,7 +155,7 @@ class ClaudeActivity:
                 except OSError:
                     trace = None
             live.add(session_id)
-            activity = trace.activity.summary() if trace else {}
+            activity = without_resources(trace.activity.summary()) if trace else {}
             status = data.get('status')
             if status in CLAUDE_WORKING:
                 state = 'working'

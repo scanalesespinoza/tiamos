@@ -135,6 +135,8 @@ def load_feed(path, uid, now=None, trusted_uid=0):
                     or not isinstance(activity.get('activity'), dict)):
                 raise ValueError('Invalid activity summary')
             chat.update({k: activity[k] for k in ('id', 'title', 'project', 'state', 'activity')})
+            # Root sessions' file paths stay behind the privilege boundary.
+            chat['activity'] = {k: v for k, v in chat['activity'].items() if k != 'resources'}
         result.append(chat)
     return result
 
