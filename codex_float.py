@@ -465,7 +465,9 @@ def serve():
     from observatory import ObservatoryWindow
     observatory = ObservatoryWindow(root, widgets, pending=notices.pending, open_session=open_from_observatory,
                                     acknowledge_session=acknowledge_session, on_visibility=observatory_visibility,
-                                    hotkeys=lambda: hotkeys.labels, available=lambda: not last_error)
+                                    hotkeys=lambda: hotkeys.labels, available=lambda: not last_error,
+                                    settings=load_json(STATE / 'observatory.json', {}),
+                                    save_settings=lambda data: atomic_json(STATE / 'observatory.json', data))
 
     def show_historical(record):
         from session_history import history_pin

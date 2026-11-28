@@ -92,5 +92,23 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(labels['observatory'], 'Ctrl+Alt+F')
 
 
+class MonitorTests(unittest.TestCase):
+    def test_monitor_index_picks_containing_or_nearest_monitor(self):
+        from avatar_layout import monitor_index
+        areas = [(0, 0, 1920, 1080), (1920, 294, 3840, 1426)]
+        self.assertEqual(monitor_index(areas, (100, 100)), 0)
+        self.assertEqual(monitor_index(areas, (2500, 800)), 1)
+        self.assertEqual(monitor_index(areas, (2500, 100)), 1, 'Above the second work area, beside the first')
+        self.assertEqual(monitor_index([], (0, 0)), 0)
+
+    def test_linux_monitors_are_ordered_left_to_right_without_duplicates(self):
+        from unittest.mock import patch
+        import avatar_layout
+        fake = type('Bridge', (), {'refresh': lambda self: {'monitors': [[1920, 294, 3840, 1426], [0, 0, 1920, 1080],
+                                                                          [0, 0, 1920, 1080]]}})()
+        with patch.object(avatar_layout.sys, 'platform', 'linux'), patch('linux_desktop.bridge', return_value=fake):
+            self.assertEqual(avatar_layout.monitor_areas(), [(0, 0, 1920, 1080), (1920, 294, 3840, 1426)])
+
+
 if __name__ == '__main__':
     unittest.main()

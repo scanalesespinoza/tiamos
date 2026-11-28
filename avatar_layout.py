@@ -179,3 +179,34 @@ def monitor_work_area(position=None):
     if not user.GetMonitorInfoW(user.MonitorFromPoint(point, 2), C.byref(info)):
         raise OSError('No se pudo consultar el area de trabajo del monitor.')
     return info.work.left, info.work.top, info.work.right, info.work.bottom
+
+
+def monitor_areas():
+    """Work areas of every monitor, ordered left to right, then top to bottom."""
+    areas = []
+    if sys.platform == 'linux':
+        from linux_desktop import bridge
+        areas = [tuple(area) for area in bridge().refresh().get('monitors') or []]
+    elif os.name == 'nt':
+        user = C.WinDLL('user32')
+        callback = C.WINFUNCTYPE(W.BOOL, W.HANDLE, W.HDC, C.POINTER(W.RECT), W.LPARAM)
+        user.EnumDisplayMonitors.argtypes = [W.HDC, C.POINTER(W.RECT), callback, W.LPARAM]
+        user.GetMonitorInfoW.argtypes = [W.HANDLE, C.POINTER(_MonitorInfo)]
+
+        def collect(handle, _dc, _rect, _data):
+            info = _MonitorInfo()
+            info.size = C.sizeof(info)
+            if user.GetMonitorInfoW(handle, C.byref(info)):
+                areas.append((info.work.left, info.work.top, info.work.right, info.work.bottom))
+            return True
+        user.EnumDisplayMonitors(None, None, callback(collect), 0)
+    if not areas:
+        areas = [tuple(monitor_work_area())]
+    return sorted(set(areas), key=lambda area: (area[0], area[1]))
+
+
+def monitor_index(areas, point):
+    """Index of the monitor containing, or nearest to, a point."""
+    x, y = point
+    return min(range(len(areas)), key=lambda index: max(areas[index][0] - x, 0, x - areas[index][2]) ** 2
+               + max(areas[index][1] - y, 0, y - areas[index][3]) ** 2) if areas else 0

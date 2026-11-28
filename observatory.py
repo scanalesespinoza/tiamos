@@ -448,14 +448,18 @@ def fit(text, width, size, weight='normal'):
 class ObservatoryWindow:
     def __init__(self, root, entries, *, pending=lambda ident: False, open_session=lambda ident: None,
                  acknowledge_session=lambda ident: None, on_visibility=lambda visible: None,
-                 hotkeys=lambda: {}, available=lambda: True):
+                 hotkeys=lambda: {}, available=lambda: True, settings=None, save_settings=lambda data: None):
         self.root, self.entries = root, entries
+        self.settings = dict(settings or {}) if isinstance(settings, dict) else {}
+        self.save_settings = save_settings
+        self.monitors = []
+        self.monitor = 0
         self.pending, self.open_session = pending, open_session
         self.acknowledge_session, self.on_visibility = acknowledge_session, on_visibility
         self.hotkeys, self.available = hotkeys, available
         self.feed = EventFeed()
         self.window = None
-        self.fullscreen = True
+        self.fullscreen = self.settings.get('fullscreen', True) is not False
         self.view = None
         self.selected = None
         self.selected_node = None
@@ -491,6 +495,7 @@ class ObservatoryWindow:
 
     def status(self):
         return {'visible': self.visible(), 'fullscreen': self.fullscreen if self.visible() else False,
+                'monitor': self.monitor + 1 if self.visible() else None, 'monitors': len(self.monitors),
                 'view': self.current_view() if self.visible() else None,
                 'selected': self.selected, 'events': len(self.feed.events)}
 
@@ -508,6 +513,8 @@ class ObservatoryWindow:
     def show(self):
         if self.window is None:
             self._build()
+        self._refresh_monitors()
+        self.monitor = self._preferred_monitor()
         self.window.deiconify()
         self.window.update_idletasks()
         self._apply_mode()
@@ -519,29 +526,91 @@ class ObservatoryWindow:
 
     def hide(self):
         if self.visible():
+            if not self.fullscreen:
+                self._refresh_monitors()
+                self.monitor = self._window_monitor()
+            self._remember()
             self.window.attributes('-fullscreen', False)
             self.window.withdraw()
             self.on_visibility(False)
         return 'break'
 
     def toggle_fullscreen(self, _event=None):
+        if not self.fullscreen:
+            # Enter full screen on the monitor where the window was left.
+            self._refresh_monitors()
+            self.monitor = self._window_monitor()
         self.fullscreen = not self.fullscreen
         self.view = None
         self.scroll = 0
         self._apply_mode()
+        self._remember()
         self.dirty = True
         return 'break'
 
-    def _apply_mode(self):
-        from avatar_layout import monitor_work_area
+    def _refresh_monitors(self):
+        from avatar_layout import monitor_areas
         try:
-            left, top, right, bottom = monitor_work_area()
+            self.monitors = monitor_areas()
         except Exception:
-            left, top = 0, 0
-            right, bottom = self.window.winfo_screenwidth(), self.window.winfo_screenheight()
+            self.monitors = []
+        if not self.monitors:
+            self.monitors = [(0, 0, self.window.winfo_screenwidth(), self.window.winfo_screenheight())]
+        self.monitor = min(self.monitor, len(self.monitors) - 1)
+
+    def _preferred_monitor(self):
+        from avatar_layout import monitor_index
+        saved = self.settings.get('monitor')
+        if isinstance(saved, list) and tuple(saved) in self.monitors:
+            return self.monitors.index(tuple(saved))
+        pointer = self.window.winfo_pointerxy()
+        return monitor_index(self.monitors, pointer)
+
+    def _window_monitor(self):
+        from avatar_layout import monitor_index
+        window = self.window
+        center = (window.winfo_rootx() + window.winfo_width() // 2, window.winfo_rooty() + window.winfo_height() // 2)
+        return monitor_index(self.monitors, center)
+
+    def _remember(self):
+        self.settings = {'monitor': list(self.monitors[self.monitor]) if self.monitors else None,
+                         'fullscreen': self.fullscreen}
+        try:
+            self.save_settings(dict(self.settings))
+        except Exception:
+            pass
+
+    def move_to(self, index):
+        if not self.visible():
+            return 'break'
+        self._refresh_monitors()
+        if not self.fullscreen:
+            self.monitor = self._window_monitor()
+        index %= len(self.monitors)
+        if index != self.monitor:
+            self.monitor = index
+            self._apply_mode()
+            self._remember()
+            self.dirty = True
+        return 'break'
+
+    def step_monitor(self, direction):
+        self._refresh_monitors()
+        current = self.monitor if self.fullscreen else self._window_monitor()
+        return self.move_to(current + direction)
+
+    def _apply_mode(self):
+        if not self.monitors:
+            self._refresh_monitors()
+        left, top, right, bottom = self.monitors[self.monitor]
         if self.fullscreen:
+            # The window manager fills the monitor that holds the window, so
+            # leave full screen, move, and only then ask for it again.
+            self.window.attributes('-fullscreen', False)
             self.window.geometry(f'{right - left}x{bottom - top}{left:+d}{top:+d}')
-            self.window.attributes('-fullscreen', True)
+            self.window.update_idletasks()
+            self.window.after(60, lambda: self.visible() and self.fullscreen
+                              and self.window.attributes('-fullscreen', True))
         else:
             self.window.attributes('-fullscreen', False)
             width, height = int((right - left) * .82), int((bottom - top) * .84)
@@ -591,6 +660,11 @@ class ObservatoryWindow:
         window.bind('<F11>', self.toggle_fullscreen)
         for sequence in ('<m>', '<M>'):
             window.bind(sequence, self.toggle_view)
+        window.bind('<Shift-Left>', lambda _event: self.step_monitor(-1))
+        window.bind('<Shift-Right>', lambda _event: self.step_monitor(1))
+        for number in range(1, 10):
+            window.bind(str(number), lambda _event, index=number - 1:
+                        self.move_to(index) if index < len(self.monitors) else 'break')
         self.header.bind('<Button-1>', self._header_click)
         self.body.bind('<Configure>', lambda _event: self._mark())
         self.timeline.bind('<Configure>', lambda _event: self._mark())
@@ -619,8 +693,11 @@ class ObservatoryWindow:
 
     def _header_click(self, event):
         for x1, y1, x2, y2, view in self.tabs:
-            if x1 <= event.x <= x2 and y1 <= event.y <= y2 and view != self.current_view():
-                self.toggle_view()
+            if x1 <= event.x <= x2 and y1 <= event.y <= y2:
+                if view == 'monitor':
+                    self.step_monitor(1)
+                elif view != self.current_view():
+                    self.toggle_view()
 
     def _click(self, event, double):
         ident = self._hit(event)
@@ -651,6 +728,12 @@ class ObservatoryWindow:
         self.menu.add_command(label='Marcar avisos como vistos', command=lambda: self.acknowledge_session(ident))
         self.menu.add_separator()
         self.menu.add_command(label='Ventana / pantalla completa', accelerator='F11', command=self.toggle_fullscreen)
+        if len(self.monitors) > 1:
+            current = self.monitor if self.fullscreen else self._window_monitor()
+            for index in range(len(self.monitors)):
+                self.menu.add_command(label=f'Mover a la pantalla {index + 1}', accelerator=str(index + 1),
+                                      state='disabled' if index == current else 'normal',
+                                      command=lambda index=index: self.move_to(index))
         self.menu.add_command(label='Cerrar observatorio', accelerator='Esc', command=self.hide)
         try:
             self.menu.tk_popup(event.x_root, event.y_root)
@@ -703,11 +786,15 @@ class ObservatoryWindow:
             hints.insert(1, hotkeys['observatory'] + ' alternar')
         if hotkeys.get('toggle_visibility'):
             hints.append(hotkeys['toggle_visibility'] + ' avatares flotantes')
-        canvas.create_text(24, 54, text='  ·  '.join(hints), anchor='w', fill=MUTED, font=(FONT, 9))
+        if len(self.monitors) > 1:
+            hints.insert(3, 'Shift+←/→ cambiar de pantalla')
+        observed = 'Sin conexión con los lectores' if not self.available() else f"{len(conditions)} {'sesión observada' if len(conditions) == 1 else 'sesiones observadas'}"
+        room = width - 48 - font(9).measure(observed) - 24
+        canvas.create_text(24, 54, text=fit('  ·  '.join(hints), room, 9), anchor='w', fill=MUTED, font=(FONT, 9))
         canvas.create_text(width - 24, 26, text=time.strftime('%H:%M:%S'), anchor='e', fill=TEXT,
                            font=(FONT, 18, 'bold'))
         canvas.create_text(width - 24, 54, text='Sin conexión con los lectores' if not self.available()
-                           else f'{len(conditions)} sesiones observadas', anchor='e',
+                           else f"{len(conditions)} {'sesión observada' if len(conditions) == 1 else 'sesiones observadas'}", anchor='e',
                            fill=SEVERITY_COLORS['problem'] if not self.available() else MUTED, font=(FONT, 9))
         counts = {severity: 0 for severity in SEVERITIES}
         for _code, severity, _reason in conditions.values():
@@ -718,7 +805,7 @@ class ObservatoryWindow:
                 continue
             label = f'{SEVERITY_LABELS[severity]} {counts[severity]}'
             chip_width = 34 + font(9, 'bold').measure(label)
-            if x + chip_width > width - 24 - font(18, 'bold').measure('00:00:00') - 300:
+            if x + chip_width > width - 24 - font(18, 'bold').measure('00:00:00') - (440 if len(self.monitors) > 1 else 300):
                 break
             color = SEVERITY_COLORS[severity]
             chip = round_rect(canvas, x, 12, x + chip_width, 40, 12, fill=CARD,
@@ -741,6 +828,13 @@ class ObservatoryWindow:
                                fill=TEXT if active else MUTED)
             self.tabs.append((tab_x, 12, tab_x + tab_width, 40, view))
             tab_x -= 6
+        if len(self.monitors) > 1:
+            label = f'Pantalla {self.monitor + 1} de {len(self.monitors)}  ⇄'
+            tab_width = font(9, 'bold').measure(label) + 24
+            tab_x -= tab_width + 6
+            round_rect(canvas, tab_x, 12, tab_x + tab_width, 40, 12, fill=CARD, outline='#80bfff', width=2)
+            canvas.create_text(tab_x + tab_width / 2, 26, text=label, font=(FONT, 9, 'bold'), fill=TEXT)
+            self.tabs.append((tab_x, 12, tab_x + tab_width, 40, 'monitor'))
         self.chip_limit = tab_x
         canvas.create_line(16, 84, width - 16, 84, fill='#243044')
 
@@ -1186,7 +1280,8 @@ class ObservatoryWindow:
             canvas.create_line(gx, 26, gx, height - 18, fill='#222c3c')
             if minute % 5 == 0:
                 label = 'ahora' if minute == 15 else f'-{15 - minute} min'
-                canvas.create_text(gx, height - 9, text=label, fill=MUTED, font=(FONT, 7))
+                canvas.create_text(gx, height - 9, text=label, fill=MUTED, font=(FONT, 7),
+                                   anchor='e' if minute == 15 else 'center')
         ranked = sorted(conditions, key=lambda ident: (SEVERITIES.index(conditions[ident][1]), ident))
         lanes = max(1, (height - 50) // 18)
         if len(ranked) > lanes:
