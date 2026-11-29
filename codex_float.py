@@ -184,6 +184,10 @@ def serve():
     quiet = tk.BooleanVar(value=load_json(STATE / 'preferences.json', {}).get('quiet', False))
     sounds = Sounds(STATE)
     sound_events = SoundEvents()
+    from avatar_order import DIVIDER, GroupDivider, Spotlight, ago_text, finished_at, groups as activity_groups
+    spotlight = Spotlight()
+    event_times = {}
+    group_order = ([], [])
 
     def save_quiet():
         atomic_json(STATE / 'preferences.json', {'quiet': quiet.get()})
@@ -191,6 +195,8 @@ def serve():
             sounds.stop()
 
     def acknowledge(ident):
+        # Hover details, opening the terminal and the inbox all count as attention.
+        spotlight.attend(ident, event_times)
         if notices.acknowledge(ident):
             atomic_json(STATE / 'notices.json', notices.records)
 
@@ -305,11 +311,27 @@ def serve():
             # The observatory draws every companion; floating ones stay out of its way.
             if group_menu.window.state() != 'withdrawn':
                 group_menu.window.withdraw()
+            divider.hide()
             return
         if avatars_hidden and not force:
+            divider.hide()
             return
-        items = [(ident, *footprint(widgets[ident]['size'], layout['mode'], is_starred(ident))) for ident in layout_order
-            if ident in widgets and ident not in hidden_ids and not widgets[ident]['manual'] and not widgets[ident]['docked']]
+
+        def automatic(ident):
+            return (ident in widgets and ident not in hidden_ids and not widgets[ident]['manual']
+                    and not widgets[ident]['docked'])
+        # Active companions first, then inactive ones, each newest first.
+        active = [ident for ident in group_order[0] if automatic(ident)]
+        inactive = [ident for ident in group_order[1] if automatic(ident)]
+        known = set(group_order[0]) | set(group_order[1])
+        inactive += [ident for ident in layout_order if automatic(ident) and ident not in known]
+        items = [(ident, *footprint(widgets[ident]['size'], layout['mode'], is_starred(ident))) for ident in active]
+        if active and inactive:
+            horizontal = layout['mode'] in ('top', 'bottom')
+            items.append((DIVIDER, 12, HALF_SIZE[1]) if horizontal else (DIVIDER, HALF_SIZE[0], 12))
+        items += [(ident, *footprint(widgets[ident]['size'], layout['mode'], is_starred(ident))) for ident in inactive]
+        if not (active and inactive) or avatars_hidden:
+            divider.hide()
         if not items:
             rectangles = [occupied_rect((widgets[ident]['window'].winfo_x(), widgets[ident]['window'].winfo_y(), *widgets[ident]['size']),
                                         layout['mode'], is_starred(ident))
@@ -324,6 +346,11 @@ def serve():
         for ident, (x, y) in arrange(items, layout_area, layout['mode']).items():
             if ident == MENU_ID:
                 group_menu.place(x, y)
+                continue
+            if ident == DIVIDER:
+                if not avatars_hidden:
+                    horizontal = layout['mode'] in ('top', 'bottom')
+                    divider.place(x, y, *((12, HALF_SIZE[1]) if horizontal else (HALF_SIZE[0], 12)))
                 continue
             entry = widgets[ident]
             x, y = avatar_origin(x, y, entry['size'], layout['mode'], is_starred(ident))
@@ -449,6 +476,7 @@ def serve():
                 entry['paint'].visible(False)
                 entry['starred_marker'].hide()
             group_menu.window.withdraw()
+            divider.hide()
         else:
             position_group(force=True)
 
@@ -467,7 +495,9 @@ def serve():
                                     acknowledge_session=acknowledge_session, on_visibility=observatory_visibility,
                                     hotkeys=lambda: hotkeys.labels, available=lambda: not last_error,
                                     settings=load_json(STATE / 'observatory.json', {}),
-                                    save_settings=lambda data: atomic_json(STATE / 'observatory.json', data))
+                                    save_settings=lambda data: atomic_json(STATE / 'observatory.json', data),
+                                    input_since=lambda: attention.input_since, spotlight=lambda: spotlight.current,
+                                    attend=acknowledge)
 
     def show_historical(record):
         from session_history import history_pin
@@ -489,6 +519,7 @@ def serve():
         roots = {record['config_dir'] for record in [*known.values(), *pins.values()] if record.get('config_dir')}
         return load_history(CODEX, roots)
 
+    divider = GroupDivider(root)
     from group_menu import GroupMenu, HistoryPicker
     history_picker = HistoryPicker(root, history_loader, show_historical, lambda: set(widgets))
     group_menu = GroupMenu(root, details, widgets, lambda: avatars_hidden, lambda: hidden_ids,
@@ -680,7 +711,7 @@ def serve():
     tick_number = 0
 
     def tick():
-        nonlocal last_error, tick_number, selected, pending, bind_request, focus_error
+        nonlocal last_error, tick_number, selected, pending, bind_request, focus_error, event_times, group_order
         if hasattr(hotkeys, 'poll'):
             hotkeys.poll()
         observed_windows = WindowSnapshot(native.inspect)
@@ -715,6 +746,9 @@ def serve():
                 if sound_event and not quiet.get() and not error:
                     sounds.play(sound_event)
                 observatory.observe(chats, time.time())
+                active_ids, inactive_ids, event_times = activity_groups(
+                    {chat['id']: chat for chat in chats}, attention.input_since)
+                group_order = (active_ids, inactive_ids)
                 changed, celebrations = notices.observe(chats, time.time())
                 if changed:
                     atomic_json(STATE / 'notices.json', notices.records)
@@ -795,6 +829,10 @@ def serve():
             selected = next_selected
             if selected in widgets and follow_selection:
                 widgets[selected]['docked'] = True
+        if selected in widgets:
+            spotlight.attend(selected, event_times)
+        blinking = spotlight.update({ident: event_times.get(ident, 0.0) for ident in widgets})
+        blink_on = (tick_number // 5) % 2 == 0
         observing = observatory.visible()
         for ident, entry in widgets.items():
             entry['unavailable'] = bool(last_error)
@@ -836,7 +874,11 @@ def serve():
                 else:
                     entry['xp_bar'].place_forget()
             entry['paint'].notice(unread, full)
-            entry['paint'].configure('window', highlightbackground='#858585' if entry['minimized'] else '#77e4c8' if active else '#46536b')
+            border = '#858585' if entry['minimized'] else '#77e4c8' if active else '#46536b'
+            if ident == blinking:
+                # The newest task or update blinks until it gets attention.
+                border = '#ffd166' if blink_on else entry['theme']['background']
+            entry['paint'].configure('window', highlightbackground=border, highlightthickness=3 if ident == blinking else 1)
             if active and entry['docked']:
                 location = dock_position(host.client, desired, host.dpi) if host and host.visible and not host.minimized else None
                 if location:
@@ -867,6 +909,10 @@ def serve():
             caption = compact_caption(entry['chat'], full)
             if status_code(entry['chat']) in ('completed', 'resting') and unread:
                 caption = '¡Turno listo!' if celebrating else 'Resultado nuevo' if full else 'Nuevo'
+            ended = finished_at(entry['chat'])
+            if ended and status_code(entry['chat']) in ('completed', 'resting', 'interrupted') and not celebrating:
+                ago = ago_text(time.time() - ended, compact=True)
+                caption = f'{caption} · {ago}' if full else ago
             if pending and pending[0] == ident:
                 caption = 'Abriendo...'
             if bind_request and bind_request[0] == ident:
@@ -906,6 +952,9 @@ def serve():
                 'sounds': dict(sounds.status(), paused_by_quiet=quiet.get()),
                 'hidden': avatars_hidden,
                 'observatory': observatory.status(),
+                'groups': {'active': list(group_order[0]), 'inactive': list(group_order[1]),
+                           'divider': divider.visible()},
+                'spotlight': spotlight.current,
                 'hidden_avatars': sorted(hidden_ids),
                 'starred': {ident: dict(starred[ident], **v['starred_marker'].status())
                             for ident, v in widgets.items() if ident in starred},

@@ -448,7 +448,10 @@ def fit(text, width, size, weight='normal'):
 class ObservatoryWindow:
     def __init__(self, root, entries, *, pending=lambda ident: False, open_session=lambda ident: None,
                  acknowledge_session=lambda ident: None, on_visibility=lambda visible: None,
-                 hotkeys=lambda: {}, available=lambda: True, settings=None, save_settings=lambda data: None):
+                 hotkeys=lambda: {}, available=lambda: True, settings=None, save_settings=lambda data: None,
+                 input_since=lambda: {}, spotlight=lambda: None, attend=lambda ident: None):
+        self.input_since, self.spotlight, self.attend = input_since, spotlight, attend
+        self.spotlight_id = None
         self.root, self.entries = root, entries
         self.settings = dict(settings or {}) if isinstance(settings, dict) else {}
         self.save_settings = save_settings
@@ -709,6 +712,7 @@ class ObservatoryWindow:
             return
         self.selected = ident
         self.selected_node = None
+        self.attend(ident)
         self.dirty = True
         if double:
             self.hide()
@@ -861,6 +865,16 @@ class ObservatoryWindow:
         rows = sorted(((SEVERITIES.index(severity), ident, reason, code)
                        for ident, (code, severity, reason) in conditions.items()
                        if severity in ('intervention', 'problem', 'review')))
+        newest = self.spotlight()
+        if newest in conditions:
+            # The newest update always leads the strip, even when its card is
+            # in a section further down.
+            from avatar_order import ago_text, finished_at
+            chat = dict(self.entries[newest].get('chat') or {}, unavailable=self.entries[newest].get('unavailable'))
+            ended = finished_at(chat)
+            reason = 'terminó ' + ago_text(now - ended, compact=True) if ended else conditions[newest][2]
+            rows = [row for row in rows if row[1] != newest]
+            rows.insert(0, (-1, newest, reason, 'spotlight'))
         top = 8 - self.scroll
         canvas.create_text(12, top + 10, anchor='w', fill=MUTED, font=(FONT, 9, 'bold'),
                            text='ATENCIÓN')
@@ -873,12 +887,14 @@ class ObservatoryWindow:
             for _rank, ident, reason, code in rows:
                 chat = (self.entries[ident].get('chat') or {})
                 label = fit(safe_preview(chat.get('title') or ident[-8:], 60), 220, 9)
-                text = fit(f'{label} · {reason}', 440, 9)
+                text = fit(f'★ Más reciente · {label} · {reason}' if code == 'spotlight' else f'{label} · {reason}', 440, 9)
                 item_width = 40 + font(9).measure(text)
                 if x + item_width > width - 12:
                     x, y = 12, y + 38
-                color = CONDITION_COLORS.get(code, SEVERITY_COLORS['problem'])
+                color = '#ffd166' if code == 'spotlight' else CONDITION_COLORS.get(code, SEVERITY_COLORS['problem'])
                 box = round_rect(canvas, x, y, x + item_width, y + 30, 10, fill=CARD, outline=color, width=2)
+                if code == 'spotlight':
+                    self.pulsing.append((canvas, box, (color, CARD)))
                 canvas.create_oval(x + 10, y + 11, x + 18, y + 19, fill=color, outline='')
                 canvas.create_text(x + 26, y + 15, text=text, anchor='w', fill=TEXT, font=(FONT, 9))
                 self.hits.append((x, y + self.scroll, x + item_width, y + 30 + self.scroll, ident))
@@ -887,59 +903,86 @@ class ObservatoryWindow:
                 x += item_width + 8
             strip = y + 38 - top
         offset = top + strip + 4
-        groups = group_by_project({ident: (project_name(self.entries[ident].get('chat') or {}),
-                                           conditions[ident][1],
-                                           str((self.entries[ident].get('chat') or {}).get('title') or ''))
-                                   for ident in conditions})
-        counts = [len(idents) for _project, idents, _worst in groups]
+        from avatar_order import groups as activity_groups
+        chats = {ident: dict(self.entries[ident].get('chat') or {}, unavailable=self.entries[ident].get('unavailable'))
+                 for ident in conditions}
+        active, inactive, times = activity_groups(chats, self.input_since())
+        spotlight = self.spotlight()
+        sections = []
+        for title, members in (('ACTIVOS', active), ('INACTIVOS', inactive)):
+            if not members:
+                continue
+            # Rooms by directory, newest member first; cards newest first.
+            rooms_by_project = {}
+            for ident in members:
+                rooms_by_project.setdefault(project_name(chats[ident]), []).append(ident)
+            ordered = sorted(rooms_by_project.items(), key=lambda item: (-times[item[1][0]], item[0].lower()))
+            sections.append((title, [(project, idents, SEVERITIES[min(SEVERITIES.index(conditions[ident][1])
+                                                                      for ident in idents)])
+                                     for project, idents in ordered]))
         compact = False
-        rooms, total = layout_rooms(counts, width, NORMAL_CARD)
+        planned = [layout_rooms([len(idents) for _p, idents, _w in groups], width, NORMAL_CARD)
+                   for _title, groups in sections]
+        total = sum(height_ + 30 for _rooms, height_ in planned)
         if total > height - strip and len(conditions) > 1:
             compact = True
-            rooms, total = layout_rooms(counts, width, COMPACT_CARD)
+            planned = [layout_rooms([len(idents) for _p, idents, _w in groups], width, COMPACT_CARD)
+                       for _title, groups in sections]
+            total = sum(height_ + 30 for _rooms, height_ in planned)
         card_width, card_height = COMPACT_CARD if compact else NORMAL_CARD
-        if not groups:
+        self.spotlight_id = spotlight
+        if not sections:
             canvas.create_text(width // 2, offset + 120, fill=MUTED, font=(FONT, 13),
                                text='Abre Codex o Claude CLI para ver a tus agentes trabajar aquí.')
-        for (project, idents, worst), (rx, ry, rw, rh, cards) in zip(groups, rooms):
-            ry += offset
-            color = SEVERITY_COLORS[worst]
-            # A folder: tab plus body, outlined with the most urgent member state.
-            canvas.create_polygon(rx, ry + 12, rx + 14, ry, rx + 170, ry, rx + 184, ry + 12,
-                                  fill='#1a2433', outline=color, width=2)
-            room = round_rect(canvas, rx, ry + 12, rx + rw, ry + rh, 12, fill=PANEL, outline=color, width=2)
-            if worst == 'intervention':
-                self.pulsing.append((canvas, room, (color, '#ffffff')))
-            canvas.create_rectangle(rx + 14, ry + 18, rx + 32, ry + 32, fill=color, outline='')
-            canvas.create_rectangle(rx + 14, ry + 15, rx + 22, ry + 18, fill=color, outline='')
-            members = [(self.entries[ident].get('chat') or {}) for ident in idents]
-            busy = sum(conditions[ident][1] in ('active', 'problem', 'intervention') for ident in idents)
-            totals = area_totals(members)
-            total_actions = sum(totals.values())
-            bars = bool(total_actions and rw > 300)
-            canvas.create_text(rx + 40, ry + 25, text=fit(project, rw - (230 if bars else 56), 11, 'bold'),
-                               anchor='w', fill=TEXT, font=(FONT, 11, 'bold'))
-            canvas.create_text(rx + 40, ry + 42, anchor='w', fill=MUTED, font=(FONT, 8),
-                               text=f"{len(idents)} {'agente' if len(idents) == 1 else 'agentes'} · {busy} activos")
-            if bars:
-                from session_metrics import AREAS
-                bar_x, bar_width = rx + rw - 170, 150
-                canvas.create_text(bar_x, ry + 22, text='Actividad acumulada', anchor='w', fill=MUTED,
-                                   font=(FONT, 7))
-                cursor = bar_x
-                for area, value in totals.items():
-                    if not value:
-                        continue
-                    span = bar_width * value / total_actions
-                    canvas.create_rectangle(cursor, ry + 32, cursor + span, ry + 40, fill=AREA_COLORS[area],
-                                            outline='')
-                    label = fit(AREAS[area], span - 2, 7)
-                    if label and not label.endswith('…'):
-                        canvas.create_text(cursor + 1, ry + 47, text=label, anchor='w', fill=MUTED, font=(FONT, 7))
-                    cursor += span
-            for ident, (cx, cy) in zip(idents, cards):
-                self._card(ident, cx, cy + offset, card_width, card_height, compact, conditions[ident],
-                           now, details_text, visual_state, number)
+        section_top = offset
+        for (title, groups), (rooms, section_height) in zip(sections, planned):
+            count = sum(len(idents) for _p, idents, _w in groups)
+            canvas.create_text(14, section_top + 12, anchor='w', fill=TEXT if title == 'ACTIVOS' else MUTED,
+                               font=(FONT, 10, 'bold'), text=f'{title} · {count}')
+            canvas.create_line(30 + font(10, 'bold').measure(f'{title} · {count}'), section_top + 12, width - 14,
+                               section_top + 12, fill='#243044')
+            offset = section_top + 26
+            for (project, idents, worst), (rx, ry, rw, rh, cards) in zip(groups, rooms):
+                ry += offset
+                color = SEVERITY_COLORS[worst]
+                # A folder: tab plus body, outlined with the most urgent member state.
+                canvas.create_polygon(rx, ry + 12, rx + 14, ry, rx + 170, ry, rx + 184, ry + 12,
+                                      fill='#1a2433', outline=color, width=2)
+                room = round_rect(canvas, rx, ry + 12, rx + rw, ry + rh, 12, fill=PANEL, outline=color, width=2)
+                if worst == 'intervention':
+                    self.pulsing.append((canvas, room, (color, '#ffffff')))
+                canvas.create_rectangle(rx + 14, ry + 18, rx + 32, ry + 32, fill=color, outline='')
+                canvas.create_rectangle(rx + 14, ry + 15, rx + 22, ry + 18, fill=color, outline='')
+                members = [(self.entries[ident].get('chat') or {}) for ident in idents]
+                busy = sum(conditions[ident][1] in ('active', 'problem', 'intervention') for ident in idents)
+                totals = area_totals(members)
+                total_actions = sum(totals.values())
+                bars = bool(total_actions and rw > 300)
+                canvas.create_text(rx + 40, ry + 25, text=fit(project, rw - (230 if bars else 56), 11, 'bold'),
+                                   anchor='w', fill=TEXT, font=(FONT, 11, 'bold'))
+                canvas.create_text(rx + 40, ry + 42, anchor='w', fill=MUTED, font=(FONT, 8),
+                                   text=f"{len(idents)} {'agente' if len(idents) == 1 else 'agentes'} · {busy} activos")
+                if bars:
+                    from session_metrics import AREAS
+                    bar_x, bar_width = rx + rw - 170, 150
+                    canvas.create_text(bar_x, ry + 22, text='Actividad acumulada', anchor='w', fill=MUTED,
+                                       font=(FONT, 7))
+                    cursor = bar_x
+                    for area, value in totals.items():
+                        if not value:
+                            continue
+                        span = bar_width * value / total_actions
+                        canvas.create_rectangle(cursor, ry + 32, cursor + span, ry + 40, fill=AREA_COLORS[area],
+                                                outline='')
+                        label = fit(AREAS[area], span - 2, 7)
+                        if label and not label.endswith('…'):
+                            canvas.create_text(cursor + 1, ry + 47, text=label, anchor='w', fill=MUTED, font=(FONT, 7))
+                        cursor += span
+                for ident, (cx, cy) in zip(idents, cards):
+                    self._card(ident, cx, cy + offset, card_width, card_height, compact, conditions[ident],
+                               now, details_text, visual_state, number)
+            section_top = offset + section_height + 4
+        offset, total = section_top, 0
         limit = max(0, offset + self.scroll + total - height)
         if self.scroll > limit:
             self.scroll = limit
@@ -966,6 +1009,14 @@ class ObservatoryWindow:
                           width=3 if severity in ('intervention', 'problem') else 2)
         if severity == 'intervention':
             self.pulsing.append((canvas, card, (color, '#ffffff')))
+        if ident == self.spotlight_id:
+            # The newest task or update blinks until it gets attention.
+            canvas.itemconfigure(card, width=4)
+            self.pulsing.append((canvas, card, ('#ffd166', CARD)))
+            tag = 'MÁS RECIENTE'
+            tag_width = font(7, 'bold').measure(tag) + 14
+            round_rect(canvas, x + width - tag_width - 8, y - 9, x + width - 8, y + 9, 8, fill='#ffd166', outline='')
+            canvas.create_text(x + width - 8 - tag_width / 2, y, text=tag, fill='#111722', font=(FONT, 7, 'bold'))
         self.hits.append((x, y + self.scroll, x + width, y + height + self.scroll, ident))
         visual = visual_state(chat, unavailable=bool(chat.get('unavailable')))
         frames = self._sprite(ident, entry, visual, compact)
@@ -1000,8 +1051,12 @@ class ObservatoryWindow:
                            font=(FONT, 9))
         started = activity.get('started_at')
         facts = []
+        from avatar_order import ago_text, finished_at
+        ended = finished_at(chat)
         if chat.get('state') == 'working' and started:
             facts.append('turno ' + time_text(now - started))
+        elif ended:
+            facts.append('terminó ' + ago_text(now - ended, compact=True))
         if activity.get('action_count'):
             facts.append(f"{activity['action_count']} acciones")
         if activity.get('updated_at'):
@@ -1210,6 +1265,9 @@ class ObservatoryWindow:
             card = round_rect(canvas, 8, y, 88, y + 52, 10, fill=CARD, outline=color, width=2)
             if severity_name == 'intervention':
                 self.pulsing.append((canvas, card, (color, '#ffffff')))
+            if ident == self.spotlight():
+                canvas.itemconfigure(card, width=4)
+                self.pulsing.append((canvas, card, ('#ffd166', CARD)))
             frames = self._sprite(ident, entry, visual_state(chat, unavailable=bool(chat.get('unavailable'))),
                                   True, size=(64, 42))
             moving = severity_name in ('active', 'problem', 'intervention')

@@ -146,6 +146,14 @@ def inside(folder):
         data = until(lambda: (s if (s := status()).get('chats') == 2 and len(s.get('hotkeys', {})) == 4 else None),
                      'Monitor did not recover shortcuts after the conflict cleared')
         assert data['pid'] == blocked['pid'], 'Shortcut recovery restarted the monitor'
+        # A finished turn moves its companion behind a divider, after the active group.
+        with (codex/f'{identities[1]}.jsonl').open('a') as stream:
+            stream.write(json.dumps({'timestamp': dt.datetime.now(dt.timezone.utc).isoformat(), 'type': 'event_msg',
+                'payload': {'type': 'task_complete', 'turn_id': 'local-smoke'}})+'\n')
+        grouped = until(lambda: (s if (s := status())['groups']['inactive'] == [identities[1]]
+                                 and s['groups']['divider'] else None), 'Finished session was not grouped')
+        assert grouped['groups']['active'] == [identities[0]]
+        assert grouped['windows'][identities[0]][0] < grouped['windows'][identities[1]][0], 'Active group is not first'
         assert not data['hotkey_error']
         assert data['capabilities']['desktop_mode'] == 'gnome'
         for index, record in enumerate(records):
@@ -248,7 +256,7 @@ def inside(folder):
         print(json.dumps({'gnome_wayland': True, 'exact_tabs': True, 'focus_sizing': True,
             'minimize_restore': True, 'docking': True, 'follow_geometry': True,
             'global_shortcuts': True, 'shortcut_conflict_recovery': True,
-            'visibility_shortcut': True, 'observatory': True,
+            'visibility_shortcut': True, 'observatory': True, 'activity_groups': True,
             'shortcut_cleanup': True, 'crash_cleanup': True, 'reconnection': True}))
     finally:
         try:
