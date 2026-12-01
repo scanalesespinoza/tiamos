@@ -68,6 +68,20 @@ def details_text(chat, now=None):
     if unavailable:
         phase = 'Última fase observada · ' + phase
     lines = [phase, observed]
+    from session_status import background_text
+    delegated = background_text(chat)
+    if delegated:
+        if code == 'delegated':
+            lines[0] = 'Coordinando trabajo en segundo plano'
+        lines.append('En segundo plano · ' + delegated)
+        for item in ((activity.get('background') or {}).get('items') or [])[:3]:
+            kind = {'agent': 'Subagente', 'workflow': 'Flujo', 'shell': 'Comando', 'monitor': 'Monitor'}.get(item.get('kind'), 'Tarea')
+            seen = item.get('last_activity')
+            lines.append(f"• {kind}{' · ' + item['description'] if item.get('description') else ''}"
+                         + (f' · actividad hace {time_text(now - seen)}' if isinstance(seen, (int, float)) else ''))
+        background_updated = (activity.get('background') or {}).get('updated_at')
+        if isinstance(background_updated, (int, float)) and (not updated or background_updated > updated):
+            lines[1] = f'Última señal · hace {time_text(now - background_updated)} (segundo plano)'
     if terminal.get('elevated') and not activity:
         lines = ['CLI administrativo detectado en tu escritorio.',
                  'Su actividad interna no está disponible; selecciona su pestaña para revisarla.']
@@ -104,7 +118,12 @@ def details_text(chat, now=None):
 
 
 def compact_caption(chat, full=True):
-    if status_code(chat) != 'working':
+    from session_status import background_count
+    code = status_code(chat)
+    if code == 'delegated':
+        count = background_count(chat)
+        return (f'{count} tarea en curso' if count == 1 else f'{count} tareas en curso') if full else f'Delegó · {count}'
+    if code != 'working':
         return status_label(chat, full)
     phase = (chat.get('activity') or {}).get('phase', '')
     for match, caption in [('Pruebas', 'Validando'), ('Edición', 'Editando'),

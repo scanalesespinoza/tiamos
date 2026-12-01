@@ -22,7 +22,7 @@ def team_status(entries, hidden=False, excluded=()):
         code = status_code(dict(chat, state=state, unavailable=entry.get('unavailable') or chat.get('unavailable')))
         if code in ('unavailable', 'unknown'):
             counts['unknown'] += 1
-        elif code in ('working', 'input', 'tool_wait'):
+        elif code in ('working', 'input', 'tool_wait', 'delegated'):
             counts['working'] += 1
             latest = (activity.get('actions') or [{}])[0]
             if code == 'input' or latest.get('outcome') == 'error':

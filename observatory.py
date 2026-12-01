@@ -28,7 +28,7 @@ SEVERITY_LABELS = {'intervention': 'Requieren intervención', 'problem': 'Con pr
 SEVERITY_COLORS = {'intervention': '#ff8a5c', 'problem': '#ff6b6b', 'review': '#c2dd7b',
                    'active': '#77e4c8', 'idle': '#869bb2', 'offline': '#5c6778'}
 CONDITION_COLORS = {'input': '#ff8a5c', 'error': '#ff6b6b', 'quiet': '#f0bd75', 'interrupted': '#f0bd75',
-                    'result': '#c2dd7b', 'working': '#77e4c8', 'tool_wait': '#80bfff',
+                    'result': '#c2dd7b', 'working': '#77e4c8', 'tool_wait': '#80bfff', 'delegated': '#b9a2ff',
                     'completed': '#a6c98a', 'resting': '#869bb2', 'closed': '#5c6778',
                     'unknown': '#a0a8b8', 'unavailable': '#a0a8b8'}
 EVENT_COLORS = {'ok': '#77e4c8', 'error': '#ff6b6b', 'warn': '#f0bd75', 'attention': '#ff8a5c',
@@ -53,12 +53,18 @@ def condition(chat, unread=False, now=None):
         return code, 'offline', status_label(chat)
     if code == 'closed':
         return 'closed', 'offline', 'CLI cerrado · doble clic para reanudar'
-    if code in ('working', 'tool_wait'):
-        if latest.get('outcome') == 'error':
+    if code in ('working', 'tool_wait', 'delegated'):
+        if latest.get('outcome') == 'error' and code != 'delegated':
             return 'error', 'problem', 'La última herramienta informó un error'
-        updated = activity.get('updated_at')
-        if isinstance(updated, (int, float)) and math.isfinite(updated) and now - updated >= QUIET_AFTER:
+        # Subagents write their own transcripts: their activity is a signal too.
+        signals = [value for value in (activity.get('updated_at'), (activity.get('background') or {}).get('updated_at'))
+                   if isinstance(value, (int, float)) and math.isfinite(value)]
+        updated = max(signals) if signals else None
+        if updated is not None and now - updated >= QUIET_AFTER:
             return 'quiet', 'problem', f'Sin señales nuevas hace {time_text(now - updated)}'
+        if code == 'delegated':
+            from session_status import background_text
+            return code, 'active', 'Delegó: ' + background_text(chat)
         return code, 'active', status_label(chat)
     if code == 'interrupted':
         return 'interrupted', 'problem', 'Turno interrumpido'
@@ -140,7 +146,8 @@ class EventFeed:
             activity = chat.get('activity') or {}
             code = status_code(chat)
             previous = self.known.get(ident)
-            state = {'code': code, 'title': title, 'started_at': activity.get('started_at'),
+            running = ((activity.get('background') or {}).get('running') or 0)
+            state = {'code': code, 'title': title, 'running': running, 'started_at': activity.get('started_at'),
                      'finished_at': activity.get('finished_at'), 'actions': deque(maxlen=64)}
             if previous:
                 state['actions'] = previous['actions']
@@ -178,6 +185,15 @@ class EventFeed:
                     self.add(state['finished_at'], ident, title, 'interrupted', 'Turno interrumpido', 'warn')
                 else:
                     self.add(state['finished_at'], ident, title, 'completed', 'Turno terminado', 'ok')
+            if running > previous.get('running', 0):
+                added = running - previous.get('running', 0)
+                self.add(now, ident, title, 'delegated',
+                         f"Delegó {added} {'tarea' if added == 1 else 'tareas'} en segundo plano · {running} en curso", 'info')
+            elif running < previous.get('running', 0):
+                done = previous.get('running', 0) - running
+                self.add(now, ident, title, 'background_done',
+                         f"{done} {'tarea en segundo plano terminó' if done == 1 else 'tareas en segundo plano terminaron'}"
+                         + (f' · quedan {running}' if running else ''), 'ok')
             if code != previous['code']:
                 if code == 'input':
                     self.add(now, ident, title, 'input', 'Necesita tu respuesta', 'attention')
@@ -1046,7 +1062,11 @@ class ObservatoryWindow:
                                outline='')
         lines_y = y + (72 if compact else 92)
         details = details_text(chat, now)
+        background = activity.get('background') or {}
         phase = (activity.get('phase') or 'En espera') if chat.get('state') == 'working' else details['activity'].split('\n')[0]
+        if background.get('running'):
+            from session_status import background_text
+            phase = (phase + ' · ' if chat.get('state') == 'working' else '') + background_text(chat)
         canvas.create_text(x + 12, lines_y, text=fit('▸ ' + phase, width - 24, 9), anchor='nw', fill=TEXT,
                            font=(FONT, 9))
         started = activity.get('started_at')
@@ -1059,12 +1079,25 @@ class ObservatoryWindow:
             facts.append('terminó ' + ago_text(now - ended, compact=True))
         if activity.get('action_count'):
             facts.append(f"{activity['action_count']} acciones")
-        if activity.get('updated_at'):
-            facts.append('señal hace ' + time_text(now - activity['updated_at']))
+        signals = [value for value in (activity.get('updated_at'), (activity.get('background') or {}).get('updated_at'))
+                   if isinstance(value, (int, float))]
+        if signals:
+            facts.append('señal hace ' + time_text(now - max(signals)))
         canvas.create_text(x + 12, lines_y + 18, text=fit(' · '.join(facts) or 'Sin actividad reciente',
                            width - 24, 8), anchor='nw', fill=MUTED, font=(FONT, 8))
         limit = 1 if compact else 3
-        for index, action in enumerate((activity.get('actions') or [])[:limit]):
+        tasks = background.get('items') or []
+        for index, item in enumerate(tasks[:limit]):
+            ay = lines_y + 38 + index * 16
+            canvas.create_oval(x + 12, ay + 2, x + 21, ay + 11, outline=CONDITION_COLORS['delegated'], width=2)
+            seen = item.get('last_activity')
+            kind = {'agent': 'Subagente', 'workflow': 'Flujo', 'shell': 'Comando', 'monitor': 'Monitor'}.get(item.get('kind'), 'Tarea')
+            label = kind + (' · ' + item['description'] if item.get('description') else '')
+            label += f' · hace {time_text(now - seen)}' if isinstance(seen, (int, float)) else ''
+            canvas.create_text(x + 26, ay, anchor='nw', fill=TEXT if index == 0 else MUTED, font=(FONT, 8),
+                               text=fit(label, width - 40, 8))
+        limit -= min(limit, len(tasks))
+        for index, action in enumerate((activity.get('actions') or [])[:limit], start=len(tasks[:3 if not compact else 1])):
             ay = lines_y + 38 + index * 16
             mark = EVENT_COLORS.get({'ok': 'ok', 'error': 'error'}.get(action.get('outcome'), 'muted'))
             canvas.create_rectangle(x + 12, ay + 3, x + 20, ay + 11, fill=mark, outline='')

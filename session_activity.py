@@ -80,6 +80,93 @@ def time_text(seconds):
     return f'{seconds // 3600} h {(seconds % 3600) // 60:02d} min'
 
 
+BACKGROUND_KINDS = ('agent', 'workflow', 'shell', 'monitor')
+BACKGROUND_LIMIT = 64
+# A task without a completion notice stops counting after this much silence:
+# subagents write their own transcript continuously while they work.
+BACKGROUND_STALE = {'agent': 30 * 60, 'workflow': 6 * 3600, 'shell': 6 * 3600, 'monitor': 3600}
+TERMINAL_STATUSES = {'completed', 'failed', 'stopped', 'killed', 'error', 'cancelled', 'canceled', 'timeout'}
+
+
+class BackgroundTasks:
+    """Bounded record of delegated work that outlives the turn that started it.
+
+    Holds task identifiers, kinds, sanitized short descriptions and times only.
+    """
+
+    def __init__(self):
+        self.tasks = {}
+        self.names = {}
+        self.folder = None
+
+    def start(self, ident, kind, description, stamp, timeout=None):
+        if not ident or kind not in BACKGROUND_KINDS:
+            return
+        ident = str(ident)[:80]
+        if ident not in self.tasks and len(self.tasks) >= BACKGROUND_LIMIT:
+            del self.tasks[min(self.tasks, key=lambda key: self.tasks[key]['started_at'])]
+        description = safe_preview(description or '', 80) or self.names.get(ident, '')
+        at = stamp.timestamp()
+        self.tasks[ident] = {'kind': kind, 'description': description, 'started_at': at, 'seen_at': at,
+                             'timeout': timeout if isinstance(timeout, (int, float)) and timeout > 0 else None}
+        if description:
+            if ident not in self.names and len(self.names) >= BACKGROUND_LIMIT:
+                del self.names[next(iter(self.names))]
+            self.names[ident] = description
+
+    def resume(self, ident, stamp):
+        self.start(ident, 'agent', self.names.get(str(ident), ''), stamp)
+
+    def finish(self, ident):
+        return self.tasks.pop(str(ident), None) is not None
+
+    def touch(self, ident, stamp):
+        if str(ident) in self.tasks:
+            self.tasks[str(ident)]['seen_at'] = stamp.timestamp()
+
+    def notification(self, text, stamp):
+        """Apply a ``<task-notification>``; return True when it was one."""
+        if '<task-notification' not in text:
+            return False
+        # One delivery can batch several notices.
+        for block in re.findall(r'<task-notification>(.*?)(?:</task-notification>|$)', text[:400000], re.S):
+            ident = re.search(r'<task-id>\s*([\w.:-]{1,80})\s*</task-id>', block)
+            status = re.search(r'<status>\s*(\w+)\s*</status>', block)
+            if ident:
+                if status and status.group(1).lower() in TERMINAL_STATUSES:
+                    self.finish(ident.group(1))
+                else:
+                    self.touch(ident.group(1), stamp)
+        return True
+
+    def _activity(self, ident, task):
+        latest = task['seen_at']
+        if task['kind'] == 'agent' and self.folder:
+            try:
+                latest = max(latest, os.stat(os.path.join(self.folder, f'agent-{ident}.jsonl')).st_mtime)
+            except (OSError, ValueError):
+                pass
+        return latest
+
+    def summary(self, now=None):
+        import time
+        now = time.time() if now is None else now
+        items = []
+        for ident, task in list(self.tasks.items()):
+            latest = self._activity(ident, task)
+            limit = task['timeout'] / 1000 + 60 if task['kind'] == 'monitor' and task['timeout'] else BACKGROUND_STALE[task['kind']]
+            if now - latest > limit:
+                continue
+            items.append({'kind': task['kind'], 'description': task['description'],
+                          'started_at': task['started_at'], 'last_activity': latest})
+        if not items:
+            return {}
+        items.sort(key=lambda item: item['last_activity'], reverse=True)
+        counts = {kind: sum(item['kind'] == kind for item in items) for kind in BACKGROUND_KINDS}
+        return {'running': len(items), **{kind + 's': count for kind, count in counts.items()},
+                'updated_at': items[0]['last_activity'], 'items': items[:6]}
+
+
 class Activity:
     def __init__(self):
         self.objective = ''
@@ -101,6 +188,7 @@ class Activity:
         self.metrics = SessionMetrics()
         self.verification = VerificationEvidence()
         self.resources = ResourceLog()
+        self.background = BackgroundTasks()
 
     def add_action(self, label, stamp, outcome='info', ident=None):
         if ident and ident in self.seen:
@@ -238,4 +326,4 @@ class Activity:
             'last_result': self.last_result, 'stats': self.metrics.summary(),
             'verification': self.verification.summary(),
             'updated_at': self.updated_at, 'action_count': self.count, 'actions': list(self.actions),
-            'resources': self.resources.summary()}
+            'resources': self.resources.summary(), 'background': self.background.summary()}

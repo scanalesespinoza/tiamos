@@ -8,7 +8,7 @@ import math
 
 from session_status import status_code
 
-ACTIVE = ('working', 'input', 'tool_wait')
+ACTIVE = ('working', 'input', 'tool_wait', 'delegated')
 DIVIDER = '__group_divider__'
 
 

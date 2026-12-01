@@ -146,7 +146,7 @@ class SoundEvents:
                 events.append('error')
                 current['last_error_sound'] = now
             if (current['complete'] > previous['complete'] and fresh(current['complete'])
-                    and not activity.get('last_completion_error')):
+                    and not activity.get('last_completion_error') and status_code(chat) != 'delegated'):
                 events.append('complete')
             if (current['level'] > previous['level'] and current['updated'] > previous['updated']
                     and fresh(current['updated'])):

@@ -50,6 +50,8 @@ def visual_state(chat, celebrating=False, greeting=False, carried=False, unavail
         return 'attention'
     if code == 'interrupted':
         return 'paused'
+    if code == 'delegated':
+        return 'working'
     if code in ('closed', 'completed', 'resting'):
         return 'celebrating' if celebrating else 'greeting' if greeting else 'sleeping'
     latest = (activity.get('actions') or [{}])[0]
@@ -79,6 +81,9 @@ class Notices:
         changed = False
         for chat in chats:
             activity = chat.get('activity') or {}
+            if status_code(chat) == 'delegated':
+                # The turn ended only to wait for delegated work: not a result yet.
+                continue
             finished = activity.get('last_completed_at')
             completion_error = activity.get('last_completion_error', False)
             if not finished and activity.get('phase') == 'Turno finalizado':
