@@ -490,6 +490,7 @@ class ObservatoryWindow:
         self.hits = []
         self.dirty = True
         self.feed_version = -1
+        self.last_observed = None
         self.map_index = {}
         self.detail_signature = None
         self.scroll = 0
@@ -497,6 +498,7 @@ class ObservatoryWindow:
     # Model ---------------------------------------------------------------
     def observe(self, chats, now=None):
         self.feed.observe(chats, now)
+        self.last_observed = time.time()
         self.dirty = True
 
     def visible(self):
@@ -808,14 +810,18 @@ class ObservatoryWindow:
             hints.append(hotkeys['toggle_visibility'] + ' avatares flotantes')
         if len(self.monitors) > 1:
             hints.insert(3, 'Shift+←/→ cambiar de pantalla')
-        observed = 'Sin conexión con los lectores' if not self.available() else f"{len(conditions)} {'sesión observada' if len(conditions) == 1 else 'sesiones observadas'}"
+        observed = self._freshness(len(conditions), now)
         room = width - 48 - font(9).measure(observed) - 24
         canvas.create_text(24, 54, text=fit('  ·  '.join(hints), room, 9), anchor='w', fill=MUTED, font=(FONT, 9))
         canvas.create_text(width - 24, 26, text=time.strftime('%H:%M:%S'), anchor='e', fill=TEXT,
                            font=(FONT, 18, 'bold'))
-        canvas.create_text(width - 24, 54, text='Sin conexión con los lectores' if not self.available()
-                           else f"{len(conditions)} {'sesión observada' if len(conditions) == 1 else 'sesiones observadas'}", anchor='e',
-                           fill=SEVERITY_COLORS['problem'] if not self.available() else MUTED, font=(FONT, 9))
+        stale = not self.available() or self.last_observed is None or now - self.last_observed > 10
+        live_color = SEVERITY_COLORS['problem'] if not self.available() else '#f0bd75' if stale else SEVERITY_COLORS['active']
+        canvas.create_text(width - 24, 54, text=observed, anchor='e', fill=live_color if stale else MUTED, font=(FONT, 9))
+        dot_x = width - 24 - font(9).measure(observed) - 12
+        dot = canvas.create_oval(dot_x - 4, 50, dot_x + 4, 58, fill=live_color, outline='')
+        if not stale:
+            self.pulsing.append((canvas, dot, (live_color, BG)))
         counts = {severity: 0 for severity in SEVERITIES}
         for _code, severity, _reason in conditions.values():
             counts[severity] += 1
@@ -857,6 +863,18 @@ class ObservatoryWindow:
             self.tabs.append((tab_x, 12, tab_x + tab_width, 40, 'monitor'))
         self.chip_limit = tab_x
         canvas.create_line(16, 84, width - 16, 84, fill='#243044')
+
+    def _freshness(self, count, now):
+        """Say plainly whether the view is live, so a quiet team is not mistaken for a frozen view."""
+        if not self.available():
+            return 'Sin conexión con los lectores'
+        sessions = f"{count} {'sesión' if count == 1 else 'sesiones'}"
+        if self.last_observed is None:
+            return sessions + ' · esperando datos'
+        age = max(0, int(now - self.last_observed))
+        if age > 10:
+            return f'{sessions} · sin datos nuevos hace {time_text(age)}'
+        return f'{sessions} · en vivo · datos de hace {age} s'
 
     def _sprite(self, ident, entry, visual, compact, size=None):
         from avatar_personality import render_frames

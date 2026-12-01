@@ -111,6 +111,19 @@ class FilesystemMapTests(unittest.TestCase):
         self.assertEqual(short_path('/srv/x', home='/home/u'), '/srv/x')
 
 
+class FreshnessTests(unittest.TestCase):
+    def test_header_says_whether_the_view_is_live(self):
+        from observatory import ObservatoryWindow
+        view = ObservatoryWindow(None, {})
+        self.assertEqual(view._freshness(2, 100), '2 sesiones · esperando datos')
+        view.observe([], now=100)
+        view.last_observed = 100
+        self.assertEqual(view._freshness(1, 102), '1 sesión · en vivo · datos de hace 2 s')
+        self.assertEqual(view._freshness(1, 130), '1 sesión · sin datos nuevos hace 30 s')
+        view.available = lambda: False
+        self.assertEqual(view._freshness(1, 102), 'Sin conexión con los lectores')
+
+
 class EventFeedTests(unittest.TestCase):
     def test_baseline_then_transitions_and_new_actions(self):
         feed = EventFeed()
