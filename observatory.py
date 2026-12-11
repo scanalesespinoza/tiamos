@@ -553,6 +553,9 @@ class ObservatoryWindow:
             self._remember()
             self.window.attributes('-fullscreen', False)
             self.window.withdraw()
+            # Sprites are rebuilt on demand; a closed observatory holds none.
+            self.sprites.clear()
+            self.dirty = True
             self.on_visibility(False)
         return 'break'
 
@@ -648,9 +651,11 @@ class ObservatoryWindow:
         window.protocol('WM_DELETE_WINDOW', self.hide)
         window.columnconfigure(0, weight=1)
         window.rowconfigure(1, weight=1)
-        self.header = tk.Canvas(window, height=86, bg=BG, highlightthickness=0)
+        from canvas_pool import CanvasPool
+        # Pooled canvases: redrawing from scratch leaks native memory in Tk 9.
+        self.header = CanvasPool(tk.Canvas(window, height=86, bg=BG, highlightthickness=0))
         self.header.grid(row=0, column=0, columnspan=2, sticky='ew')
-        self.body = tk.Canvas(window, bg=BG, highlightthickness=0)
+        self.body = CanvasPool(tk.Canvas(window, bg=BG, highlightthickness=0))
         self.body.grid(row=1, column=0, sticky='nsew', padx=(12, 6))
         side = tk.Frame(window, bg=PANEL, width=400)
         side.grid(row=1, column=1, rowspan=2, sticky='ns', padx=(6, 12), pady=(0, 12))
@@ -674,7 +679,7 @@ class ObservatoryWindow:
             for name, color in {**EVENT_COLORS, **CONDITION_COLORS}.items():
                 widget.tag_configure('c-' + name, foreground=color)
             widget.configure(state='disabled')
-        self.timeline = tk.Canvas(window, height=176, bg=PANEL, highlightthickness=0)
+        self.timeline = CanvasPool(tk.Canvas(window, height=176, bg=PANEL, highlightthickness=0))
         self.timeline.grid(row=2, column=0, sticky='ew', padx=(12, 6), pady=(8, 12))
         for sequence in ('<Escape>', '<Control-Alt-f>', '<Control-Alt-F>'):
             window.bind(sequence, lambda _event: self.hide())
@@ -787,11 +792,14 @@ class ObservatoryWindow:
             self.selected = ranked[0] if ranked else None
         self.pulsing = []
         self._header(conditions, now)
+        self.header.end()
         if self.current_view() == 'map':
             self._map(conditions, now, number)
         else:
             self._rooms(conditions, now, number)
+        self.body.end()
         self._timeline(conditions, now)
+        self.timeline.end()
         self._detail(conditions, now)
         self._events()
 
@@ -1276,6 +1284,8 @@ class ObservatoryWindow:
                 color = blend(ACCESS_COLORS[node.get('last_access', 'read')], PANEL, .55) if age is not None else '#4d5b74'
             else:
                 strength = 1 if age is None or age < 60 else max(.4, 1 - (age - 60) / 1800)
+                # A finite palette: every distinct color is native state Tk keeps.
+                strength = round(strength * 20) / 20
                 color = blend(ACCESS_COLORS[dominant(node['counts'])], PANEL, strength)
             text, size, weight, text_width = labels[node['key']]
             extra = []

@@ -33,6 +33,8 @@ class DesktopBridge:
         self.want_shortcuts = False
         self.next_poll = 0
         self.next_attach = 0
+        self.signature = None
+        self.changed_at = 0
         self.connection = None
 
     def call(self, method, signature=None, args=()):
@@ -51,9 +53,17 @@ class DesktopBridge:
     def refresh(self, force=False):
         if not force and time.monotonic() < self.next_poll:
             return self.data
-        self.next_poll = time.monotonic() + .1
         try:
             data = json.loads(self.call('Snapshot')[0])
+            # Poll fast only while focus, windows or the pointer move; an idle
+            # desktop needs a few snapshots per second, not ten.
+            signature = (data.get('foreground'), data.get('pointer'),
+                         tuple((w.get('id'), tuple(w.get('client') or ()), w.get('minimized'))
+                               for w in data.get('windows', [])))
+            stamp = time.monotonic()
+            if signature != self.signature:
+                self.signature, self.changed_at = signature, stamp
+            self.next_poll = stamp + (.1 if stamp - self.changed_at < 2 or data.get('events') else .35)
             if data.get('version') != 1:
                 raise ValueError('Unsupported desktop protocol')
             now = time.monotonic()

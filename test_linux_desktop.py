@@ -156,6 +156,24 @@ class LinuxDesktopTests(unittest.TestCase):
         self.assertEqual(factory.call_args.args[2], {'toggle_visibility': 'Return', 'observatory': 'f'})
         self.assertEqual(set(hotkeys.labels), {'cycle_next', 'cycle_previous', 'toggle_visibility', 'observatory'})
 
+    def test_idle_desktop_is_polled_slowly_and_changes_quickly(self):
+        bridge = DesktopBridge()
+        state = {'foreground': 1}
+        def call(method):
+            return (json.dumps({'version': 1, 'foreground': state['foreground'], 'pointer': [0, 0],
+                                'windows': [], 'events': []}),)
+        with patch.object(bridge, 'call', side_effect=call), patch('linux_desktop.time.monotonic') as clock:
+            clock.return_value = 100
+            bridge.refresh(force=True)
+            self.assertAlmostEqual(bridge.next_poll, 100.1)
+            clock.return_value = 103
+            bridge.refresh(force=True)
+            self.assertAlmostEqual(bridge.next_poll, 103.35, msg='Unchanged for two seconds: slow polling')
+            state['foreground'] = 2
+            clock.return_value = 104
+            bridge.refresh(force=True)
+            self.assertAlmostEqual(bridge.next_poll, 104.1, msg='A focus change restores fast polling')
+
     def test_monitor_selection_preserves_negative_origins(self):
         desktop = SimpleNamespace(refresh=lambda: {'pointer': [-100, 100],
             'monitors': [[-1600, 30, 0, 900], [0, 30, 1920, 1080]]})

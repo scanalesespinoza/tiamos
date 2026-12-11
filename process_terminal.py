@@ -1,4 +1,5 @@
 """Current controlling-terminal identity, including newly allocated Linux PTYs."""
+import os
 from pathlib import Path
 import sys
 
@@ -16,3 +17,46 @@ def controlling_terminal(process):
     except (OSError, ValueError, IndexError):
         return None
     return device or None
+
+
+def processes_named(names, proc='/proc'):
+    """PIDs whose kernel command name is in ``names``, or None off Linux.
+
+    Reading the one-line ``comm`` file of each process is far cheaper than a
+    full psutil scan of every process every few seconds; callers inspect only
+    the few matches with psutil.
+    """
+    if sys.platform != 'linux':
+        return None
+    names = {name.lower() for name in names}
+    found = []
+    try:
+        entries = os.scandir(proc)
+    except OSError:
+        return None
+    with entries:
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                with open(os.path.join(proc, entry.name, 'comm'), 'rb') as stream:
+                    name = stream.read(64).strip().decode('utf-8', 'replace').lower()
+            except OSError:
+                continue
+            if name in names:
+                found.append(int(entry.name))
+    return found
+
+
+def candidate_processes(names, psutil):
+    """psutil processes possibly named ``names``: a /proc fast path or a full scan."""
+    pids = processes_named(names)
+    if pids is None:
+        return psutil.process_iter(['name'])
+    result = []
+    for pid in pids:
+        try:
+            result.append(psutil.Process(pid))
+        except psutil.Error:
+            continue
+    return result

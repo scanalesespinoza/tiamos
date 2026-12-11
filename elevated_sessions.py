@@ -51,7 +51,9 @@ def describe(process, desktop_uid):
 
 
 def collect(uid, processes=None, now=None):
-    processes = psutil.process_iter(['name']) if processes is None else processes
+    if processes is None:
+        from process_terminal import candidate_processes
+        processes = candidate_processes(('codex', 'claude'), psutil)
     sessions = []
     for process in processes:
         try:

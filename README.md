@@ -316,6 +316,15 @@ tiamos resume <session-UUID>
 
 Wait for the original turn to finish before moving the conversation to the CLI. Desktop chats are hidden until a live CLI client or launcher registration identifies them. The utility does not close the desktop app or stop its work. WSL sessions in a separate Linux home are not included.
 
+## Resource usage
+
+tiamos is meant to sit beside your agents without competing with them. Measured on Linux (GNOME, six sessions, observatory open):
+
+- **Memory:** about 75 MB resident, flat over time. Earlier builds redrew the observatory from scratch about once a second; Tk 9.0 keeps roughly 80 bytes of native memory for every canvas item created and deleted, so a long-open observatory grew by gigabytes over days. The observatory now reuses its canvas items between frames (`canvas_pool.py`), and its sprites are released when it closes.
+- **CPU:** about 3–4 % of one core on average, startup included. Session discovery finds CLI processes by reading each process's short kernel name and inspects only the matches, instead of a full process scan every two seconds. The GNOME integration polls the compositor ten times a second only while focus, windows or the pointer change, and about three times a second when the desktop is idle. GNOME Terminal tab selection is read at most twice a second.
+
+The elevated observer uses the same process scan. Reinstall it with `sudo python3 scripts/install_observer.py --uid "$(id -u)" --activity` to update it.
+
 ## State and maintenance
 
 The reader opens `CODEX_HOME/state_5.sqlite` (default `~/.codex`) read-only and incrementally scans referenced lifecycle and activity events every two seconds. It excludes archived threads and subagents. Only bounded, sanitized objective/progress excerpts are retained in memory for the detail card; command output and reasoning content are not retained. Thread names are displayed locally. Database and rollout formats are version-specific; unavailable sources produce an error in `status` rather than a false idle result.

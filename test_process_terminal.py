@@ -62,7 +62,7 @@ class TerminalIdentityTests(unittest.TestCase):
                     cwd=lambda: '/test', open_files=lambda: []))
                 self.assertEqual(len(collect(1000, clients)['sessions']), index + 1)
                 with patch('portable_discovery.os.getuid', return_value=0), \
-                     patch('portable_discovery.psutil.process_iter', return_value=clients):
+                     patch('portable_discovery.candidate_processes', return_value=clients):
                     self.assertEqual(len(native_clients()), index + 1)
             # No controlling terminal means no avatar, even with valid ancestry.
             background = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],
@@ -80,3 +80,21 @@ class TerminalIdentityTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class ProcessesNamedTests(unittest.TestCase):
+    def test_reads_comm_files_and_skips_vanished_processes(self):
+        import os, sys, tempfile
+        from unittest.mock import patch
+        from process_terminal import processes_named
+        with tempfile.TemporaryDirectory() as proc:
+            for pid, name in ((10, 'claude\n'), (11, 'bash\n'), (12, 'Codex\n')):
+                os.makedirs(os.path.join(proc, str(pid)))
+                with open(os.path.join(proc, str(pid), 'comm'), 'w') as stream:
+                    stream.write(name)
+            os.makedirs(os.path.join(proc, '13'))  # exited between listing and reading
+            os.makedirs(os.path.join(proc, 'self'))
+            with patch.object(sys, 'platform', 'linux'):
+                self.assertEqual(sorted(processes_named(('claude', 'codex'), proc)), [10, 12])
+            with patch.object(sys, 'platform', 'darwin'):
+                self.assertIsNone(processes_named(('claude',), proc))
