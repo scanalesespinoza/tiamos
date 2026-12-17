@@ -6,6 +6,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from elevated_activity import ClaudeActivity
 from elevated_sessions import collect, describe, load_feed
 from session_status import status_code
 
@@ -116,3 +117,158 @@ class ObserverTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+CLAUDE_SID = '11111111-2222-4333-8444-555555555555'
+
+
+@unittest.skipUnless(os.name == 'posix', 'Optional POSIX elevated-process observer')
+class ClaudeActivityTests(unittest.TestCase):
+    def setUp(self):
+        ticks = patch('claude_trace.linux_start_ticks', return_value=4242)
+        ticks.start()
+        self.addCleanup(ticks.stop)
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.home = Path(self.folder.name)
+        (self.home/'sessions').mkdir()
+        (self.home/'projects'/'-home-user').mkdir(parents=True)
+
+    def record(self, provider='claude'):
+        return {'pid': 20, 'created_at': 10, 'provider': provider, 'terminal_pid': 10,
+                'terminal_created_at': 5, 'shell_pid': 11}
+
+    def session(self, **extra):
+        data = {'pid': 20, 'sessionId': CLAUDE_SID, 'procStart': '4242', 'kind': 'interactive',
+                'entrypoint': 'cli', 'cwd': '/home/user/project', 'name': 'Services Offering', **extra}
+        (self.home/'sessions'/'20.json').write_text(json.dumps(data))
+
+    def transcript(self, *records):
+        path = self.home/'projects'/'-home-user'/f'{CLAUDE_SID}.jsonl'
+        path.write_text(''.join(json.dumps(r) + '\n' for r in records))
+
+    def enrich(self, *records):
+        ClaudeActivity(self.home).enrich(list(records))
+        return records
+
+    def test_busy_session_reports_working_with_title_and_project(self):
+        self.session(status='busy')
+        self.transcript({'type': 'user', 'sessionId': CLAUDE_SID, 'uuid': 'u1',
+                         'timestamp': '2026-11-21T10:00:00Z', 'message': {'content': 'Refina la oferta'}})
+        row, = self.enrich(self.record())
+        chat = row['chat']
+        self.assertEqual((chat['id'], chat['state'], chat['project']), (f'claude:{CLAUDE_SID}', 'working', 'project'))
+        self.assertEqual(chat['title'], 'Services Offering')
+
+    def test_user_given_name_wins_over_generated_title(self):
+        self.transcript({'type': 'ai-title', 'sessionId': CLAUDE_SID, 'aiTitle': 'Generated title'})
+        self.session(status='busy')
+        row, = self.enrich(self.record())
+        self.assertEqual(row['chat']['title'], 'Generated title')
+        self.session(status='busy', nameSource='user')
+        row, = self.enrich(self.record())
+        self.assertEqual(row['chat']['title'], 'Services Offering')
+
+    def test_waiting_and_idle_states(self):
+        self.session(status='waiting_for_permission')
+        row, = self.enrich(self.record())
+        self.assertEqual((row['chat']['state'], row['chat']['activity']['phase']), ('working', 'Esperando intervención'))
+        self.session(status='idle')
+        row, = self.enrich(self.record())
+        self.assertEqual(row['chat']['state'], 'sleeping')
+
+    def test_unverifiable_sessions_stay_unknown(self):
+        self.session(status='busy', procStart='9999')  # recycled pid: start ticks differ
+        codex, claude = self.enrich(self.record('codex'), self.record())
+        self.assertNotIn('chat', claude)
+        self.assertNotIn('chat', codex)
+        (self.home/'sessions'/'20.json').unlink()
+        row, = self.enrich(self.record())
+        self.assertNotIn('chat', row)
+
+    def test_unknown_status_without_transcript_is_not_guessed(self):
+        self.session(status='something-new')
+        row, = self.enrich(self.record())
+        self.assertNotIn('chat', row)
+
+    def test_malformed_metadata_and_transcripts_never_raise(self):
+        self.session(status=['busy'], cwd=5, name={'x': 1})
+        self.transcript({'type': 'assistant', 'sessionId': CLAUDE_SID, 'uuid': 'a1',
+                         'timestamp': '2026-11-21T10:00:00Z', 'message': ['not', 'a', 'dict']},
+                        {'type': 'assistant', 'sessionId': CLAUDE_SID, 'uuid': 'a2', 'timestamp': '2026-11-21T10:00:01Z',
+                         'message': {'content': [{'type': 'tool_use', 'id': ['x'], 'name': 5, 'input': 'text'}]}},
+                        {'type': 'user', 'sessionId': CLAUDE_SID, 'uuid': 'u1', 'timestamp': '2026-11-21T10:00:02Z',
+                         'message': {'content': [{'type': 'tool_result', 'tool_use_id': {'a': 1}}]}},
+                        {'type': 'user', 'sessionId': CLAUDE_SID, 'uuid': 'u2',
+                         'timestamp': '2026-11-21T10:00:03Z', 'message': {'content': 'Sigue con la oferta'}})
+        row, = self.enrich(self.record())
+        chat = row['chat']
+        self.assertEqual((chat['title'], chat['project'], chat['state']), ('Claude', '', 'working'),
+                         'A valid record after malformed ones is still read')
+
+    def test_symlinked_or_oversized_metadata_is_refused(self):
+        # A symlink to an otherwise valid session file must still be refused.
+        self.session(status='busy')
+        target = self.home/'elsewhere.json'
+        (self.home/'sessions'/'20.json').rename(target)
+        (self.home/'sessions'/'20.json').symlink_to(target)
+        row, = self.enrich(self.record())
+        self.assertNotIn('chat', row)
+        (self.home/'sessions'/'20.json').unlink()
+        self.session(status='busy', padding='x' * (70 * 1024))
+        row, = self.enrich(self.record())
+        self.assertNotIn('chat', row)
+
+    def test_directory_in_place_of_metadata_leaks_no_descriptor(self):
+        (self.home/'sessions'/'20.json').mkdir()
+        fds = '/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'  # Linux, macOS
+        before = len(os.listdir(fds))
+        activity = ClaudeActivity(self.home)
+        for _ in range(20):
+            row = self.record()
+            activity.enrich([row])
+            self.assertNotIn('chat', row)
+        self.assertLessEqual(len(os.listdir(fds)), before)
+
+    def test_session_resumed_in_two_terminals_keeps_two_ids(self):
+        self.session(status='busy')
+        other = dict(self.record(), pid=21)
+        data = json.loads((self.home/'sessions'/'20.json').read_text())
+        (self.home/'sessions'/'21.json').write_text(json.dumps(dict(data, pid=21)))
+        with patch('claude_trace.linux_start_ticks', return_value=4242):
+            first, second = self.enrich(self.record(), other)
+        self.assertEqual(first['chat']['id'], f'claude:{CLAUDE_SID}')
+        self.assertEqual(second['chat']['id'], f'claude:{CLAUDE_SID}:21')
+
+    def test_one_failing_reader_keeps_the_other_providers_activity(self):
+        from elevated_sessions import enrich_safely
+
+        class Broken:
+            provider = 'claude'
+
+            def enrich(self, sessions):
+                sessions[1]['chat'] = {'id': 'partial'}
+                raise TypeError('format changed')
+
+        codex = dict(self.record('codex'), chat={'id': 'codex-1'})
+        claude = self.record()
+        with patch('sys.stderr'):
+            enrich_safely(Broken(), [codex, claude])
+        self.assertEqual(codex['chat'], {'id': 'codex-1'})
+        self.assertNotIn('chat', claude)
+
+    def test_activity_override_mounts_only_what_the_observer_reads(self):
+        source = (Path(__file__).resolve().parent/'scripts'/'install_observer.py').read_text()
+        self.assertIn('BindReadOnlyPaths=-/root/.codex -/root/.claude/sessions -/root/.claude/projects', source)
+        self.assertNotIn('-/root/.claude\\n', source)
+
+    def test_enriched_feed_passes_desktop_validation(self):
+        self.session(status='busy')
+        data = {'version': 1, 'uid': 1000, 'heartbeat': 100, 'sessions': list(self.enrich(self.record()))}
+        path = self.home/'feed'/'sessions.json'
+        path.parent.mkdir(mode=0o750)
+        path.write_text(json.dumps(data))
+        path.chmod(0o600)
+        rows = load_feed(path, 1000, now=101, trusted_uid=os.getuid())
+        self.assertEqual((rows[0]['provider'], rows[0]['state']), ('claude', 'working'))
+
