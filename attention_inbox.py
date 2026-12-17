@@ -1,6 +1,32 @@
 """On-demand attention list; all events and persistence belong to the model."""
 import tkinter as tk
 from tkinter import ttk
+import unicodedata
+
+KINDS = (('all', 'Todos los avisos'), ('input', 'Necesita tu respuesta'), ('error', 'Error de herramienta'),
+         ('interrupted', 'Turno interrumpido'), ('result', 'Resultado por revisar'))
+
+
+def fold(text):
+    """Case- and accent-insensitive form for searching (``Sesión`` matches ``sesion``)."""
+    decomposed = unicodedata.normalize('NFKD', str(text)).casefold()
+    return ''.join(character for character in decomposed if not unicodedata.combining(character))
+
+
+def filter_rows(rows, query='', kind='all'):
+    """Rows whose session or reason contains every word of ``query``, of ``kind``."""
+    words = fold(query).split()
+    return [row for row in rows
+            if (kind == 'all' or row.get('kind') == kind)
+            and all(word in fold(f"{row.get('session', '')} {row.get('reason', '')}") for word in words)]
+
+
+def counter_text(shown, total):
+    if total == 0:
+        return 'Sin avisos'
+    if shown == total:
+        return f"{total} {'aviso' if total == 1 else 'avisos'}"
+    return f'{shown} de {total} avisos'
 
 
 class AttentionWindow:
@@ -9,6 +35,7 @@ class AttentionWindow:
         self.open_session, self.acknowledge, self.before_show = open_session, acknowledge, before_show
         self.window = None
         self.rows = {}
+        self.all_rows = []
         self.signature = None
 
     def visible(self):
@@ -21,18 +48,37 @@ class AttentionWindow:
         self.window.deiconify()
         self.window.lift()
         self.refresh()
-        self.tree.focus_set()
+        (self.tree if self.tree.get_children() else self.search).focus_set()
 
     def _build(self):
         self.window = tk.Toplevel(self.root)
         self.window.withdraw()
         self.window.title('Necesita tu atención · tiamos')
-        self.window.geometry('680x330')
-        self.window.minsize(520, 250)
+        self.window.geometry('720x400')
+        self.window.minsize(560, 300)
         self.window.attributes('-topmost', True)
         self.window.protocol('WM_DELETE_WINDOW', self.window.withdraw)
         ttk.Label(self.window, text='Necesita tu atención', font=('Segoe UI', 12, 'bold')).pack(anchor='w', padx=14, pady=(12, 4))
-        ttk.Label(self.window, text='Revisa los avisos; las solicitudes se responden en su terminal.').pack(anchor='w', padx=14, pady=(0, 10))
+        ttk.Label(self.window, text='Revisa los avisos; las solicitudes se responden en su terminal.').pack(anchor='w', padx=14, pady=(0, 8))
+        tools = ttk.Frame(self.window)
+        tools.pack(fill='x', padx=14, pady=(0, 8))
+        ttk.Label(tools, text='Buscar').pack(side='left')
+        self.query = tk.StringVar(master=self.window)
+        self.search = ttk.Entry(tools, textvariable=self.query, width=28)
+        self.search.pack(side='left', padx=(6, 12))
+        self.kind_labels = dict(KINDS)
+        self.kind_choice = tk.StringVar(master=self.window, value=self.kind_labels['all'])
+        self.kind_box = ttk.Combobox(tools, textvariable=self.kind_choice, state='readonly', width=22,
+                                     values=[label for _, label in KINDS])
+        self.kind_box.pack(side='left')
+        self.counter = tk.StringVar(master=self.window)
+        ttk.Label(tools, textvariable=self.counter).pack(side='right')
+        # Filtering re-renders the rows already read: it never reads sessions again.
+        self.query.trace_add('write', lambda *_: self._render())
+        self.kind_box.bind('<<ComboboxSelected>>', lambda _: (self._render(), self.tree.focus_set()))
+        self.search.bind('<Down>', self._to_list)
+        self.search.bind('<Return>', self._to_list)
+        self.search.bind('<Escape>', self._escape_search)
         body = ttk.Frame(self.window)
         body.pack(fill='both', expand=True, padx=14)
         self.tree = ttk.Treeview(body, columns=('session', 'reason', 'age'), show='headings', selectmode='browse')
@@ -47,16 +93,52 @@ class AttentionWindow:
         self.tree.bind('<Return>', lambda _: self.open_selected())
         self.tree.bind('<Control-Return>', lambda _: self.mark_seen())
         self.tree.bind('<Double-1>', self._double_click)
+        self.tree.bind('<Up>', self._from_top)
+        self.window.bind('<Control-f>', lambda _: self._focus_search())
+        self.window.bind('<Control-F>', lambda _: self._focus_search())
         self.window.bind('<Escape>', lambda _: self.window.withdraw())
         self.window.bind('<Control-Return>', lambda _: self.mark_seen())
         self.message = tk.StringVar()
-        ttk.Label(self.window, textvariable=self.message, wraplength=640).pack(fill='x', padx=14, pady=8)
+        # Footer and message are packed at the bottom before the list, so a small
+        # window shrinks the list instead of hiding the buttons.
         footer = ttk.Frame(self.window)
-        footer.pack(fill='x', padx=14, pady=(0, 12))
+        footer.pack(side='bottom', fill='x', padx=14, pady=(0, 12), before=body)
+        ttk.Label(self.window, textvariable=self.message, wraplength=680).pack(
+            side='bottom', fill='x', padx=14, pady=8, before=body)
         self.seen_button = ttk.Button(footer, text='Marcar visto', command=self.mark_seen)
         self.seen_button.pack(side='left')
         self.open_button = ttk.Button(footer, text='Ir a la sesión', command=self.open_selected)
         self.open_button.pack(side='right')
+
+    def kind(self):
+        return next((key for key, label in KINDS if label == self.kind_choice.get()), 'all')
+
+    def _focus_search(self):
+        self.search.focus_set()
+        self.search.select_range(0, 'end')
+        return 'break'
+
+    def _to_list(self, _event=None):
+        children = self.tree.get_children()
+        if children:
+            target = (self.tree.selection() or children)[0]
+            self.tree.selection_set(target)
+            self.tree.focus(target)
+            self.tree.focus_set()
+        return 'break'
+
+    def _from_top(self, _event=None):
+        children = self.tree.get_children()
+        if not children or self.tree.selection() in ((), (children[0],)):
+            return self._focus_search()
+        return None
+
+    def _escape_search(self, _event=None):
+        if self.query.get():
+            self.query.set('')
+            return 'break'
+        self.window.withdraw()
+        return 'break'
 
     def refresh(self):
         if not self.visible():
@@ -66,6 +148,14 @@ class AttentionWindow:
         if signature == self.signature:
             return
         self.signature = signature
+        self.all_rows = rows
+        self._render()
+
+    def _render(self):
+        if self.window is None:
+            return
+        rows = filter_rows(self.all_rows, self.query.get(), self.kind())
+        self.counter.set(counter_text(len(rows), len(self.all_rows)))
         selected = self.tree.selection()
         self.rows = {row['key']: row for row in rows}
         for key in self.tree.get_children():
@@ -93,14 +183,18 @@ class AttentionWindow:
         row = self.selected()
         self.open_button.configure(state='normal' if row and row['available'] else 'disabled')
         self.seen_button.configure(state='normal' if row and row['kind'] != 'input' else 'disabled')
-        if not self.rows:
+        if not self.all_rows:
             message = 'No hay avisos pendientes.'
+        elif not self.rows:
+            total = len(self.all_rows)
+            message = (f"Ningún aviso coincide con la búsqueda o el filtro. Hay {total} "
+                       f"{'aviso pendiente' if total == 1 else 'avisos pendientes'} en total; Esc limpia la búsqueda.")
         elif row and row['kind'] == 'input':
             message = 'Esta solicitud sigue pendiente. Responde en la terminal; verla no la resuelve.'
         elif row and row['stale']:
             message = 'Aviso conservado; la sesión no está disponible. Puedes marcarlo como visto.'
         else:
-            message = 'Enter: ir a la sesión · Ctrl+Enter: marcar visto · Esc: cerrar'
+            message = 'Enter: ir a la sesión · Ctrl+Enter: marcar visto · Ctrl+F: buscar · Esc: cerrar'
         self.message.set(message)
 
     def _double_click(self, event):

@@ -466,6 +466,8 @@ def serve():
             atomic_json(STATE / 'attention.json', attention.snapshot())
 
     inbox = AttentionWindow(root, attention_rows, open_chat, acknowledge_attention, details.hide)
+    # Hover cards would cover the inbox while the pointer crosses avatars.
+    details.blocked = inbox.visible
 
     def observatory_visibility(visible):
         details.hide()

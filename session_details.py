@@ -151,6 +151,8 @@ class DetailsCard:
         self.profile = False
         self.graphical = True
         self.hover_suspended = False
+        # Another window (for example the attention inbox) can block hover cards.
+        self.blocked = lambda: False
         self.window = tk.Toplevel(root)
         self.window.withdraw()
         self.window.title('tiamos · Detalles')
@@ -232,7 +234,7 @@ class DetailsCard:
 
     def request(self, ident):
         self.cancel_leave()
-        if self.hover_suspended or any(entry.get('drag') for entry in self.entries.values()) or self.pinned or ident == self.ident or ident == self.target:
+        if self.hover_suspended or self.blocked() or any(entry.get('drag') for entry in self.entries.values()) or self.pinned or ident == self.ident or ident == self.target:
             return
         self.cancel_request()
         self.target = ident
