@@ -63,7 +63,9 @@ def tabs(force=False):
                         pending.extend((child, depth+1) for child in list(node)[:32])
     except Exception:
         result = []
-    _cache = (time.monotonic() + .2, result)
+    # Each walk creates accessibility proxies; half a second keeps selection
+    # highlighting responsive without walking the tree five times a second.
+    _cache = (time.monotonic() + .5, result)
     return result
 
 

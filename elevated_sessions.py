@@ -51,7 +51,9 @@ def describe(process, desktop_uid):
 
 
 def collect(uid, processes=None, now=None):
-    processes = psutil.process_iter(['name']) if processes is None else processes
+    if processes is None:
+        from process_terminal import candidate_processes
+        processes = candidate_processes(('codex', 'claude'), psutil)
     sessions = []
     for process in processes:
         try:
@@ -135,6 +137,8 @@ def load_feed(path, uid, now=None, trusted_uid=0):
                     or not isinstance(activity.get('activity'), dict)):
                 raise ValueError('Invalid activity summary')
             chat.update({k: activity[k] for k in ('id', 'title', 'project', 'state', 'activity')})
+            # Root sessions' file paths stay behind the privilege boundary.
+            chat['activity'] = {k: v for k, v in chat['activity'].items() if k != 'resources'}
         result.append(chat)
     return result
 

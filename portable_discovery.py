@@ -5,7 +5,7 @@ import time
 import uuid
 
 import psutil
-from process_terminal import controlling_terminal
+from process_terminal import candidate_processes, controlling_terminal
 from cli_sessions import STATE, read, save
 from claude_sessions import ClaudeSessions
 from session_history import load_history, history_pin
@@ -13,9 +13,9 @@ from session_history import load_history, history_pin
 
 def native_clients():
     result = []
-    for process in psutil.process_iter(['pid', 'name']):
+    for process in candidate_processes(('codex', 'claude', 'node', 'nodejs'), psutil):
         try:
-            name = (process.info['name'] or '').lower()
+            name = (process.name() or '').lower()
             if name not in {'codex', 'claude', 'node', 'nodejs'}:
                 continue
             terminal = controlling_terminal(process)

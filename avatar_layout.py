@@ -64,7 +64,8 @@ def arrange(items, area, anchor='top', margin=12, gap=12):
     return positions
 
 
-KEYS = [('top', 0x26, 'Up'), ('right', 0x27, 'Right'), ('left', 0x25, 'Left'), ('toggle_visibility', 0x28, 'Down')]
+KEYS = [('top', 0x26, 'Up'), ('right', 0x27, 'Right'), ('left', 0x25, 'Left'),
+        ('toggle_visibility', 0x0D, 'Enter'), ('observatory', 0x46, 'F')]
 
 
 def menu_after(rectangles, area, anchor='top', size=36, gap=12):
@@ -83,19 +84,57 @@ def menu_after(rectangles, area, anchor='top', size=36, gap=12):
     return left, top
 
 
-def register_available(register, unregister):
-    for modifiers, label in [(0x4003, 'Ctrl+Alt'), (0x4007, 'Ctrl+Alt+Shift')]:
-        held = []
-        for index, (_, key, _) in enumerate(KEYS):
-            ident = 0x7a10 + index
-            if not register(ident, modifiers, key):
+# Independent groups: an occupied key falls back or fails only for its own group.
+GROUPS = (('top', 'right', 'left'), ('toggle_visibility',), ('observatory',))
+
+
+def register_available(register, unregister, altgr_text=lambda key: False):
+    """Register each group with Ctrl+Alt, else Ctrl+Alt+Shift; return ``(held, labels)``.
+
+    Windows reports AltGr as Ctrl+Alt, so Ctrl+Alt+key would swallow a character
+    the keyboard layout types with AltGr+key (``[`` is AltGr+F on Hungarian).
+    Such groups start directly with Ctrl+Alt+Shift.
+    """
+    held, labels = [], {}
+    for group in GROUPS:
+        keys = [(KEYS.index(entry), entry) for entry in KEYS if entry[0] in group]
+        for modifiers, label in [(0x4003, 'Ctrl+Alt'), (0x4007, 'Ctrl+Alt+Shift')]:
+            if modifiers == 0x4003 and any(altgr_text(key) for _, (_, key, _) in keys):
+                continue
+            taken = []
+            for index, (_, key, _) in keys:
+                ident = 0x7a10 + index
+                if not register(ident, modifiers, key):
+                    break
+                taken.append(ident)
+            if len(taken) == len(keys):
+                held.extend(taken)
+                labels.update({anchor: f'{label}+{name}' for _, (anchor, _, name) in keys})
                 break
-            held.append(ident)
-        if len(held) == len(KEYS):
-            return held, {anchor: f'{label}+{name}' for anchor, _, name in KEYS}
-        for ident in held:
-            unregister(ident)
-    return [], {}
+            for ident in taken:
+                unregister(ident)
+    return held, labels
+
+
+def altgr_types_text(key):
+    """Whether AltGr+key types a character in the current Windows keyboard layout."""
+    try:
+        user = C.WinDLL('user32')
+        # Keyboard layout handles are pointer sized; never truncate them to int.
+        user.GetKeyboardLayout.restype = W.HKL
+        user.MapVirtualKeyExW.argtypes = [W.UINT, W.UINT, W.HKL]
+        user.ToUnicodeEx.argtypes = [W.UINT, W.UINT, C.POINTER(C.c_ubyte), W.LPWSTR, C.c_int, W.UINT, W.HKL]
+        state = (C.c_ubyte * 256)()
+        for vk in (0x11, 0x12, 0xA2, 0xA5):  # Ctrl, Alt, left Ctrl, right Alt (AltGr)
+            state[vk] = 0x80
+        buffer = C.create_unicode_buffer(8)
+        layout = user.GetKeyboardLayout(0)
+        scan = user.MapVirtualKeyExW(key, 0, layout)
+        # Flag 4: do not change the kernel keyboard state (dead keys stay intact).
+        count = user.ToUnicodeEx(key, scan, state, buffer, len(buffer), 4, layout)
+        return count > 0 and buffer.value[:1].isprintable()
+    except (AttributeError, OSError):
+        return False
 
 
 class GlobalHotkeys:
@@ -129,9 +168,9 @@ class GlobalHotkeys:
         try:
             held, self.labels = register_available(
                 lambda ident, modifiers, key: user.RegisterHotKey(None, ident, modifiers, key),
-                lambda ident: user.UnregisterHotKey(None, ident))
+                lambda ident: user.UnregisterHotKey(None, ident), altgr_types_text)
             if not held:
-                self.error = 'Atajos de flechas ocupados; utiliza el menú de los avatares.'
+                self.error = 'Atajos de tiamos ocupados; utiliza el menú de los avatares.'
             self.ready.set()
             message = W.MSG()
             while not self.stop.wait(.03):
@@ -178,3 +217,34 @@ def monitor_work_area(position=None):
     if not user.GetMonitorInfoW(user.MonitorFromPoint(point, 2), C.byref(info)):
         raise OSError('No se pudo consultar el area de trabajo del monitor.')
     return info.work.left, info.work.top, info.work.right, info.work.bottom
+
+
+def monitor_areas():
+    """Work areas of every monitor, ordered left to right, then top to bottom."""
+    areas = []
+    if sys.platform == 'linux':
+        from linux_desktop import bridge
+        areas = [tuple(area) for area in bridge().refresh().get('monitors') or []]
+    elif os.name == 'nt':
+        user = C.WinDLL('user32')
+        callback = C.WINFUNCTYPE(W.BOOL, W.HANDLE, W.HDC, C.POINTER(W.RECT), W.LPARAM)
+        user.EnumDisplayMonitors.argtypes = [W.HDC, C.POINTER(W.RECT), callback, W.LPARAM]
+        user.GetMonitorInfoW.argtypes = [W.HANDLE, C.POINTER(_MonitorInfo)]
+
+        def collect(handle, _dc, _rect, _data):
+            info = _MonitorInfo()
+            info.size = C.sizeof(info)
+            if user.GetMonitorInfoW(handle, C.byref(info)):
+                areas.append((info.work.left, info.work.top, info.work.right, info.work.bottom))
+            return True
+        user.EnumDisplayMonitors(None, None, callback(collect), 0)
+    if not areas:
+        areas = [tuple(monitor_work_area())]
+    return sorted(set(areas), key=lambda area: (area[0], area[1]))
+
+
+def monitor_index(areas, point):
+    """Index of the monitor containing, or nearest to, a point."""
+    x, y = point
+    return min(range(len(areas)), key=lambda index: max(areas[index][0] - x, 0, x - areas[index][2]) ** 2
+               + max(areas[index][1] - y, 0, y - areas[index][3]) ** 2) if areas else 0

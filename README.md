@@ -24,9 +24,9 @@ tiamos on
 
 The installer copies the source application to `~/.local/share/tiamos/app`, adds `~/.local/bin/tiamos` and a desktop launcher, and preserves the existing runtime preferences. `--autostart` is optional. The extension is installed under `~/.local/share/gnome-shell/extensions/agentlings@agentlings.local`; existing enabled extensions are preserved. **Log out and back in once after first installing the extension.** New extension code loads at the next desktop login; the shortcut update from an already running v1 extension has the live-session compatibility path described below. The installer does not end your desktop session or enable Shell unsafe mode. Run `tiamos off` before updating an existing installation.
 
-With the extension available, `tiamos status` reports `capabilities.desktop_mode: "gnome"` and actual registered shortcuts. **Ctrl+Alt+Page Down** advances through **top → left → bottom → right → top**; **Ctrl+Alt+Page Up** reverses that cycle. These are **AvPág** and **RePág** on Spanish keyboards. The bottom group is centered above the work-area edge and wraps upward. Both menus expose all four positions and the cycle actions. A placement action regroups manually moved or docked avatars, and the selected position persists across app restarts. Arrow shortcuts are no longer reserved on Linux; visibility remains available from the menu.
+With the extension available, `tiamos status` reports `capabilities.desktop_mode: "gnome"` and actual registered shortcuts. **Ctrl+Alt+Page Down** advances through **top → left → bottom → right → top**; **Ctrl+Alt+Page Up** reverses that cycle. These are **AvPág** and **RePág** on Spanish keyboards. The bottom group is centered above the work-area edge and wraps upward. Both menus expose all four positions and the cycle actions. A placement action regroups manually moved or docked avatars, and the selected position persists across app restarts. Arrow shortcuts are no longer reserved on Linux. **Ctrl+Alt+Enter** hides or shows every floating avatar, and **Ctrl+Alt+F** opens or closes the [agent observatory](#agent-observatory).
 
-Version 2 of the extension reserves exactly these two shortcuts, with no modifier fallback. If they are occupied, the app reports it, retains the placement menu, and retries every three seconds until both keys become available. Existing desktop bindings are preserved; transient login or cleanup conflicts recover without restarting tiamos. Updating from the already loaded version 1 works immediately without logging out: tiamos releases its old arrow grabs and temporarily uses two named GNOME custom shortcuts that deliver placement-only D-Bus signals. Unrelated bindings are preserved. Normal shutdown removes these compatibility bindings; startup cleans up any left by a crashed monitor. At the next desktop login, extension v2 provides native grabs with the existing automatic crash cleanup. No desktop restart or Shell unsafe mode is used for this migration.
+Version 3 of the extension reserves exactly these four shortcuts, with no modifier fallback, in three independent groups: the placement pair, visibility, and the observatory. An occupied key disables only its own group. The app reports which keys are busy, keeps every action in the menus, and retries every three seconds until the missing keys become available. Existing desktop bindings are preserved; transient login or cleanup conflicts recover without restarting tiamos. Updating from the already loaded version 1 works immediately without logging out: tiamos releases its old arrow grabs and temporarily uses two named GNOME custom shortcuts that deliver placement-only D-Bus signals. Unrelated bindings are preserved. Normal shutdown removes these compatibility bindings; startup cleans up any left by a crashed monitor. At the next desktop login, the current extension provides native grabs with the existing automatic crash cleanup. Updating from an already loaded version 2 also works without logging out: v2 keeps grabbing the placement keys natively, and tiamos adds two named custom shortcuts for **Ctrl+Alt+Enter** and **Ctrl+Alt+F** until extension v3 loads at the next login. No desktop restart or Shell unsafe mode is used for this migration.
 
 Automatic tab association requires one unique exact tab title and a validated terminal-process ancestor, or a single terminal window with one tab and one CLI client. Multiple candidates remain unbound. For an ambiguous session, right-click its avatar, choose the existing manual binding action, and select its terminal tab within eight seconds. That binding remembers the selected GNOME Terminal tab, so double-clicking the avatar restores the same tab. Closed or replaced tab identities are rejected. Window IDs, process identity and current tab selection are checked before focus; a live CLI is never duplicated just because its window cannot be identified.
 
@@ -153,7 +153,8 @@ A 36-pixel circular **⋮** button follows the end of the automatic avatar group
 
 Its border is mint while any session is working, amber when a working session explicitly requests intervention or its latest tool action failed, and gray otherwise. Tool waits alone do not request attention; unavailable sessions do not contribute stale alerts. The menu shows working/resting/unknown counts and visible/total avatars, including hidden sessions in activity counts. These observations reuse the existing one-second refresh; the button and avatar sizes are unchanged.
 
-- **Ocultar avatares / Mostrar avatares** toggles the whole group. Ctrl+Alt+Down uses the same state; the circle stays visible to restore the group.
+- **Ocultar avatares / Mostrar avatares** toggles the whole group. Ctrl+Alt+Enter uses the same state; the circle stays visible to restore the group.
+- **Observatorio de agentes** opens the full-screen [agent observatory](#agent-observatory) (Ctrl+Alt+F where registered).
 - **Avatares visibles** chooses individual companions. These choices persist across restarts and are preserved while the whole group is hidden.
 - **Mostrar todos los avatares** restores every currently listed companion, clearing their individual hidden choices and the temporary group hide.
 - **Ubicación**, **Modo tranquilo**, **Sonidos**, and **Apagar tiamos** remain reachable from the group menu even when no avatars are visible. Placement shows the registered shortcuts where supported.
@@ -172,6 +173,12 @@ tiamos never infers a need for human input from elapsed time. Missing or stale d
 
 The activity card also shows the last observed test/build check, its reported outcome and age, and whether file edits were observed afterward. A tool's reported success does not establish test coverage or certify the current workspace. Unknown outcomes remain unknown. These summaries use the existing fixed activity categories, retain only one check and one edit in memory, and reconstruct from the existing session reader without storing commands or output or launching any checks. Equal timestamps preserve observed event order. The CLI exposes this metadata under `activity.<session>.verification`.
 
+
+### Delegated work (Claude subagents and background tasks)
+
+Claude often hands work to background subagents, background shell commands, monitors or workflows, ends its own turn, and waits for their completion notices. Previously such a session looked finished or silent. tiamos now follows those tasks from the transcript: every background launch and its identifier, resumes through `SendMessage`, `TaskStop`, and the `<task-notification>` completion notices. Notices are read whether they are queued, delivered while Claude works, or delivered as a message. A batch of notices in one message is handled too.
+
+While delegated work runs, the companion shows **Trabajando con subagentes** (for example **3 tareas en curso**) instead of a finished turn. It stays in the active group, and the completion sound and the new-result notice wait until the delegated work and the follow-up turn end. The detail card and observatory list the running tasks with their short descriptions and latest activity. Each subagent's own transcript counts as a sign of life, so a long delegation is not reported as "sin señales". A task without a completion notice stops counting after a period of silence: 30 minutes for a subagent, the monitor's own timeout, or 6 hours for commands and workflows. Only task identifiers, kinds, short sanitized descriptions and times are kept. This applies to sessions run with sudo as well, through the elevated observer; reinstall it with `sudo python3 scripts/install_observer.py --uid "$(id -u)" --activity` to update.
 ## Attention inbox
 
 Open **⋮ → Necesita tu atención…** to review explicit requests for input, observed tool errors, interrupted turns, and unread results in one list. The group ring remains amber while notices are pending, including hidden companions. Enter opens the selected available session; **Marcar visto** or Ctrl+Enter acknowledges an error, interruption, or result. Escape closes the inbox. Requests for input must be answered in their original terminal and cannot be dismissed as resolved here. An ordinary tool wait never becomes a request for human input.
@@ -260,6 +267,8 @@ Objective and progress previews are bounded and sanitized locally, retained only
 
 ## Group placement and global shortcuts
 
+**Active first, newest first.** The automatic group shows active companions (working, waiting for your answer or for a tool) first, then inactive ones, separated by a thin dashed divider. Within each group the most recent task or update comes first: a turn that started, finished or was interrupted, or a request for your answer. Tool actions alone do not reorder companions, so they keep their places while they work. The newest update blinks with a yellow border until you attend to it: hover for its details, open its terminal, focus its terminal, or click it in the observatory. Events from before tiamos started do not blink. Inactive companions show how long ago their turn ended, for example **Turno terminado · hace 12 min** (just **hace 12 min** on small companions). `tiamos status` reports `groups` and `spotlight`.
+
 New companions default to a centered row at the top of the monitor, with spacing based on their actual size and additional rows when needed. Adding sessions or changing the active session reflows the automatic group. Dragging a companion removes it from automatic placement and preserves its position across restarts.
 
 The application registers these global shortcuts only when Windows reports the entire group is available:
@@ -269,9 +278,10 @@ The application registers these global shortcuts only when Windows reports the e
 | Ctrl+Alt+Up | Top center |
 | Ctrl+Alt+Right | Right center |
 | Ctrl+Alt+Left | Left center |
-| Ctrl+Alt+Down | Hide/show all avatars |
+| Ctrl+Alt+Enter | Hide/show all avatars |
+| Ctrl+Alt+F | Open/close the agent observatory |
 
-**Ctrl+Alt+Down** temporarily hides every avatar and the detail card; press it again to restore them. Sessions keep running, positions are retained, and newly discovered companions remain hidden until you restore the group. Placement shortcuts can still reposition the hidden group. Restarting the avatar application starts visible. When the visibility shortcut is registered, **Ocultar avatares** is also available in the context menu.
+**Ctrl+Alt+Enter** temporarily hides every avatar and the detail card; press it again to restore them. Sessions keep running, positions are retained, and newly discovered companions remain hidden until you restore the group. Placement shortcuts can still reposition the hidden group. Restarting the avatar application starts visible. **Ocultar avatares** and **Observatorio de agentes** are also available in the avatar context menu and the group menu.
 
 Placement shortcuts reposition all companions on the monitor containing the mouse pointer, reset their manual placements, and keep the group centered and separated. The chosen group position persists. Group placement overrides terminal docking until the next explicit double-click, which can anchor the selected companion to its terminal again. Automatic focus changes preserve the chosen group placement.
 
@@ -281,6 +291,22 @@ Plain `codex` clients are matched using their live process workspaces and termin
 
 Starting another CLI client or persisting/renaming a conversation automatically refreshes the tab inspection, even inside an existing terminal window. An inactive new tab is discovered after the next two-second input-idle interval; no avatar restart is required. Ordinary turn timestamp updates do not trigger additional inactive-tab inspections.
 
+## Agent observatory
+
+**Ctrl+Alt+F**, or **Observatorio de agentes** in either menu, opens a full-screen window that shows the whole team in much more graphic detail. Press **F11** to switch between full screen and a regular window, and **Esc** or **Ctrl+Alt+F** to close it. With several monitors, **Shift+←/→**, the number keys (**1**, **2**, …), the **Pantalla N de M** header button or the right-click menu move it to another monitor, in full screen or as a window. F11 enters full screen on the monitor where you left the window. The chosen monitor and mode are remembered across openings and restarts (`observatory.json` in the runtime directory). Monitors are numbered left to right. While it is open, the floating avatars and the group button step aside; they return when it closes.
+
+- **Header:** team counts by condition (needing your intervention, with problems, results to review, working, resting, closed or without state) and the time.
+- **Active and inactive sections:** the rooms are split into **Activos** and **Inactivos**, each ordered newest first, with cards newest first and their end time (**terminó hace 12 min**). The newest update blinks, is tagged **MÁS RECIENTE**, and always leads the attention strip, even when its card is further down.
+- **Attention strip:** every session that needs you, with the reason: a session waiting for your answer, a failed latest tool action, an interrupted turn, a new result to review, or a working session without new signals for five minutes or more. That last observation reports elapsed silence, not a diagnosed stall.
+- **Directories as rooms:** each working directory is drawn as a folder containing the avatars working in it. Its outline uses the most urgent member's color and pulses while someone needs your intervention. A stacked bar summarizes the accumulated activity areas (exploration, editing, validation, delivery, tools) of its sessions.
+- **Agent cards:** the animated companion, provider and level, a status pill, current phase, turn duration, action count, time since the last signal, the latest tool actions with their outcome, and XP progress. Rooms switch to compact cards when space runs out; use the mouse wheel to reach rooms below.
+- **Selected session:** the side panel shows the same evidence as the detail card (activity, latest actions, verification, objective, latest progress or result, alerts).
+- **Session events:** a feed of the events derived from successive observations: turns started and finished, interruptions, tool actions and their errors, requests for your answer, tool waits, closed or reopened CLIs, and sessions entering or leaving observation.
+- **Timeline:** the last 15 minutes per session, with the running turn as a bar and events as markers.
+- **Filesystem map:** the window mode (F11) opens on a map of where the agents work; **M** or the header tabs switch between **Salas** and **Mapa de archivos** in either mode. The common root becomes a caption, and each working directory a branch with the directories, files, web hosts and MCP servers its agents read, searched, ran or edited. Paths outside every working directory appear under **Otras rutas**, and web hosts and MCP servers under **Web y MCP**. Colors show the dominant access (write, read, search, run) and fade with age. A red ring marks a resource whose tool reported an error; an amber lock marks names that suggest secrets (for example `.env` or `*.pem`). Each agent sits in the left column, linked to its directory, with dashed trails to its latest resources: one per agent, and four for the selected agent. Click a resource for its path, access counts, last access and the agents that touched it. Each working directory shows its 16 most recent resources (10 with four or more sessions), and the rest are counted as `+N`.
+
+Click a card or attention item to select it; double-click to go to its terminal (the observatory closes first). Right-click offers **Ir a la terminal** and **Marcar avisos como vistos**. The observatory reuses the bounded summaries that already feed the avatars; it reads no terminal contents, and its event history is kept in memory only (up to 400 events). For the map, the session readers keep up to 240 resource identities per session in memory: paths, web hosts and MCP server names with access counts and times. They never keep file contents, command lines or URLs beyond the host. A command's argument counts as a path only if it exists relative to the command's working directory. These identities are not written to disk, and sessions shown through the elevated observer never send them across the privilege boundary. `tiamos status` reports `observatory.visible`, `fullscreen`, `view`, `monitor`/`monitors` and the selected session.
+
 ## Continue chats from the desktop app
 
 ```powershell
@@ -289,6 +315,15 @@ tiamos resume <session-UUID>
 ```
 
 Wait for the original turn to finish before moving the conversation to the CLI. Desktop chats are hidden until a live CLI client or launcher registration identifies them. The utility does not close the desktop app or stop its work. WSL sessions in a separate Linux home are not included.
+
+## Resource usage
+
+tiamos is meant to sit beside your agents without competing with them. Measured on Linux (GNOME, six sessions, observatory open):
+
+- **Memory:** about 75 MB resident, flat over time. Earlier builds redrew the observatory from scratch about once a second; Tk 9.0 keeps roughly 80 bytes of native memory for every canvas item created and deleted, so a long-open observatory grew by gigabytes over days. The observatory now reuses its canvas items between frames (`canvas_pool.py`), and its sprites are released when it closes.
+- **CPU:** about 3–4 % of one core on average, startup included. Session discovery finds CLI processes by reading each process's short kernel name and inspects only the matches, instead of a full process scan every two seconds. The GNOME integration polls the compositor ten times a second only while focus, windows or the pointer change, and about three times a second when the desktop is idle. GNOME Terminal tab selection is read at most twice a second.
+
+The elevated observer uses the same process scan. Reinstall it with `sudo python3 scripts/install_observer.py --uid "$(id -u)" --activity` to update it.
 
 ## State and maintenance
 

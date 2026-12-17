@@ -1,10 +1,12 @@
 """Bounded, privacy-conscious summaries of observable session events."""
 from collections import deque
 import json
+import os
 import re
 import unicodedata
 from session_metrics import SessionMetrics
 from session_verification import VerificationEvidence
+from session_resources import ResourceLog, command_paths, patch_paths
 
 
 def text_content(content):
@@ -78,6 +80,93 @@ def time_text(seconds):
     return f'{seconds // 3600} h {(seconds % 3600) // 60:02d} min'
 
 
+BACKGROUND_KINDS = ('agent', 'workflow', 'shell', 'monitor')
+BACKGROUND_LIMIT = 64
+# A task without a completion notice stops counting after this much silence:
+# subagents write their own transcript continuously while they work.
+BACKGROUND_STALE = {'agent': 30 * 60, 'workflow': 6 * 3600, 'shell': 6 * 3600, 'monitor': 3600}
+TERMINAL_STATUSES = {'completed', 'failed', 'stopped', 'killed', 'error', 'cancelled', 'canceled', 'timeout'}
+
+
+class BackgroundTasks:
+    """Bounded record of delegated work that outlives the turn that started it.
+
+    Holds task identifiers, kinds, sanitized short descriptions and times only.
+    """
+
+    def __init__(self):
+        self.tasks = {}
+        self.names = {}
+        self.folder = None
+
+    def start(self, ident, kind, description, stamp, timeout=None):
+        if not ident or kind not in BACKGROUND_KINDS:
+            return
+        ident = str(ident)[:80]
+        if ident not in self.tasks and len(self.tasks) >= BACKGROUND_LIMIT:
+            del self.tasks[min(self.tasks, key=lambda key: self.tasks[key]['started_at'])]
+        description = safe_preview(description or '', 80) or self.names.get(ident, '')
+        at = stamp.timestamp()
+        self.tasks[ident] = {'kind': kind, 'description': description, 'started_at': at, 'seen_at': at,
+                             'timeout': timeout if isinstance(timeout, (int, float)) and timeout > 0 else None}
+        if description:
+            if ident not in self.names and len(self.names) >= BACKGROUND_LIMIT:
+                del self.names[next(iter(self.names))]
+            self.names[ident] = description
+
+    def resume(self, ident, stamp):
+        self.start(ident, 'agent', self.names.get(str(ident), ''), stamp)
+
+    def finish(self, ident):
+        return self.tasks.pop(str(ident), None) is not None
+
+    def touch(self, ident, stamp):
+        if str(ident) in self.tasks:
+            self.tasks[str(ident)]['seen_at'] = stamp.timestamp()
+
+    def notification(self, text, stamp):
+        """Apply a ``<task-notification>``; return True when it was one."""
+        if '<task-notification' not in text:
+            return False
+        # One delivery can batch several notices.
+        for block in re.findall(r'<task-notification>(.*?)(?:</task-notification>|$)', text[:400000], re.S):
+            ident = re.search(r'<task-id>\s*([\w.:-]{1,80})\s*</task-id>', block)
+            status = re.search(r'<status>\s*(\w+)\s*</status>', block)
+            if ident:
+                if status and status.group(1).lower() in TERMINAL_STATUSES:
+                    self.finish(ident.group(1))
+                else:
+                    self.touch(ident.group(1), stamp)
+        return True
+
+    def _activity(self, ident, task):
+        latest = task['seen_at']
+        if task['kind'] == 'agent' and self.folder:
+            try:
+                latest = max(latest, os.stat(os.path.join(self.folder, f'agent-{ident}.jsonl')).st_mtime)
+            except (OSError, ValueError):
+                pass
+        return latest
+
+    def summary(self, now=None):
+        import time
+        now = time.time() if now is None else now
+        items = []
+        for ident, task in list(self.tasks.items()):
+            latest = self._activity(ident, task)
+            limit = task['timeout'] / 1000 + 60 if task['kind'] == 'monitor' and task['timeout'] else BACKGROUND_STALE[task['kind']]
+            if now - latest > limit:
+                continue
+            items.append({'kind': task['kind'], 'description': task['description'],
+                          'started_at': task['started_at'], 'last_activity': latest})
+        if not items:
+            return {}
+        items.sort(key=lambda item: item['last_activity'], reverse=True)
+        counts = {kind: sum(item['kind'] == kind for item in items) for kind in BACKGROUND_KINDS}
+        return {'running': len(items), **{kind + 's': count for kind, count in counts.items()},
+                'updated_at': items[0]['last_activity'], 'items': items[:6]}
+
+
 class Activity:
     def __init__(self):
         self.objective = ''
@@ -98,6 +187,8 @@ class Activity:
         self.last_result = ''
         self.metrics = SessionMetrics()
         self.verification = VerificationEvidence()
+        self.resources = ResourceLog()
+        self.background = BackgroundTasks()
 
     def add_action(self, label, stamp, outcome='info', ident=None):
         if ident and ident in self.seen:
@@ -116,6 +207,8 @@ class Activity:
         payload = record.get('payload', {})
         kind = record.get('type')
         event = payload.get('type')
+        if kind in ('session_meta', 'turn_context'):
+            self.resources.set_cwd(payload.get('cwd'))
         if kind == 'event_msg':
             turn = payload.get('turn_id') or payload.get('task_id')
             if event == 'task_started':
@@ -180,6 +273,7 @@ class Activity:
                     reported_error = isinstance(result, dict) and result.get('isError') is True
                     failed = reported_error or (code is not None and code != 0) or str(item.get('status', '')).lower() in {'failed', 'error'}
                     outcome = 'error' if failed else 'ok' if code == 0 or str(item.get('status', '')).lower() == 'completed' else 'info'
+                    self.observe_resources(item, stamp, outcome)
                     self.add_action(label, stamp, outcome, item.get('id'))
                     self.phase = 'Revisando resultados'
         elif kind == 'response_item':
@@ -190,12 +284,39 @@ class Activity:
                 except (ValueError, TypeError):
                     parsed = None
                 command = parsed.get('cmd', parsed.get('command', '')) if isinstance(parsed, dict) else arguments
+                name = payload.get('name', '')
+                if name == 'apply_patch':
+                    self.resources.paths(patch_paths(parsed.get('input', '') if isinstance(parsed, dict) else arguments,
+                                                     self.resources.cwd), stamp)
+                elif isinstance(parsed, dict):
+                    self.resources.tool(name, parsed, stamp)
                 self.phase = category(command, payload.get('name', ''))
                 self.updated_at = stamp.timestamp()
             elif event == 'reasoning':
                 # Observe only the event type, never reasoning text or summaries.
                 self.phase = 'Analizando'
                 self.updated_at = stamp.timestamp()
+
+    def observe_resources(self, item, stamp, outcome):
+        kind = item.get('type')
+        if kind == 'CommandExecution':
+            workdir = item.get('cwd') or self.resources.cwd
+            pairs = command_paths(item.get('command', ''), workdir)
+            for parsed in item.get('parsed_cmd') or []:
+                if isinstance(parsed, dict) and parsed.get('type') in ('read', 'list_files', 'search') and parsed.get('path'):
+                    path = parsed['path'] if os.path.isabs(str(parsed['path'])) else os.path.join(workdir or '', str(parsed['path']))
+                    if os.path.isabs(path):
+                        pairs.append((os.path.normpath(path), 'read' if parsed['type'] == 'read' else 'search'))
+            self.resources.paths(pairs, stamp, outcome)
+        elif kind == 'FileChange' and isinstance(item.get('changes'), (dict, list)):
+            changes = item['changes']
+            names = changes.keys() if isinstance(changes, dict) else [c.get('path') for c in changes if isinstance(c, dict)]
+            base = self.resources.cwd
+            self.resources.paths([(os.path.normpath(name if os.path.isabs(name) else os.path.join(base or '', name)), 'write')
+                                  for name in names if isinstance(name, str) and (os.path.isabs(name) or base)][:32],
+                                 stamp, outcome)
+        elif kind == 'McpToolCall' and item.get('server'):
+            self.resources.tool('mcp__' + str(item['server']) + '__' + str(item.get('tool', '')), {}, stamp, outcome=outcome)
 
     def summary(self):
         return {'objective': self.objective, 'progress': self.progress, 'final': self.final,
@@ -204,4 +325,5 @@ class Activity:
             'last_error_at': self.last_error_at, 'last_interrupted_at': self.last_interrupted_at,
             'last_result': self.last_result, 'stats': self.metrics.summary(),
             'verification': self.verification.summary(),
-            'updated_at': self.updated_at, 'action_count': self.count, 'actions': list(self.actions)}
+            'updated_at': self.updated_at, 'action_count': self.count, 'actions': list(self.actions),
+            'resources': self.resources.summary(), 'background': self.background.summary()}

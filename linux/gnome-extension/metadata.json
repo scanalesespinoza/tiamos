@@ -3,5 +3,5 @@
   "name": "tiamos desktop integration",
   "description": "Terminal focus, window geometry and shortcuts for the local tiamos companion.",
   "shell-version": ["45", "46", "47", "48", "49", "50"],
-  "version": 2
+  "version": 3
 }

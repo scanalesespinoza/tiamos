@@ -11,7 +11,14 @@ const IFACE = `<node><interface name="org.agentlings.Desktop1">
 <method name="Attach"><arg type="s" direction="out"/></method>
 <method name="Detach"/>
 </interface></node>`;
-const KEYS = [['cycle_next', 'Page_Down'], ['cycle_previous', 'Page_Up']];
+// Each group is reserved all-or-nothing and independently of the others, so an
+// occupied observatory key never takes the placement cycle down with it.
+const GROUPS = [
+    [['cycle_next', 'Page_Down', 'Page_Down'], ['cycle_previous', 'Page_Up', 'Page_Up']],
+    [['toggle_visibility', 'Return', 'Enter']],
+    [['observatory', 'f', 'F']],
+];
+const ACTIONS = GROUPS.flat().map(([name]) => name);
 const TERMINALS = new Set(['org.gnome.Terminal', 'org.gnome.Ptyxis', 'org.gnome.Console',
     'org.kde.konsole', 'kitty', 'Alacritty', 'com.mitchellh.ghostty', 'xfce4-terminal', 'xterm']);
 
@@ -97,23 +104,29 @@ export default class tiamos extends Extension {
                 Gio.BusNameWatcherFlags.NONE, null, () => this._detach());
         }
         this._release();
-        const groups = [['<Control><Alt>', 'Ctrl+Alt']];
-        for (const [modifiers, label] of groups) {
-            for (const [name, key] of KEYS) {
-                const accelerator = `${modifiers}${key}`;
-                const action = global.display.grab_accelerator(accelerator, Meta.KeyBindingFlags.NONE);
+        const busy = [];
+        for (const group of GROUPS) {
+            const held = [];
+            for (const [name, key, label] of group) {
+                const action = global.display.grab_accelerator(`<Control><Alt>${key}`, Meta.KeyBindingFlags.NONE);
                 if (action === 0)
                     break;
+                held.push([action, name, label]);
+            }
+            if (held.length !== group.length) {
+                for (const [action] of held)
+                    global.display.ungrab_accelerator(action);
+                busy.push(...group.map(([, , label]) => `Ctrl+Alt+${label}`));
+                continue;
+            }
+            for (const [action, name, label] of held) {
                 this._held.set(action, name);
                 Main.wm.allowKeybinding(Meta.external_binding_name_for_action(action), Shell.ActionMode.NORMAL);
-                this._labels[name] = `${label}+${key}`;
+                this._labels[name] = `Ctrl+Alt+${label}`;
             }
-            if (this._held.size === KEYS.length)
-                break;
-            this._release();
         }
-        this._error = this._held.size ? null : 'Atajos ocupados; utiliza el menú de tiamos.';
-        invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({labels: this._labels, error: this._error})]));
+        this._error = busy.length ? `Atajos ocupados (${busy.join(', ')}); utiliza el menú de tiamos.` : null;
+        invocation.return_value(new GLib.Variant('(s)', [JSON.stringify({labels: this._labels, error: this._error, actions: ACTIONS})]));
     }
 
     _detach() {

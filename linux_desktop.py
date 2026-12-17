@@ -15,6 +15,10 @@ from platform_runtime import PortableWindows
 SERVICE = 'org.agentlings.Desktop'
 OBJECT = '/org/agentlings/Desktop'
 INTERFACE = 'org.agentlings.Desktop1'
+# Actions grabbed by extension v2, which predates the visibility and
+# observatory shortcuts and does not report its action list.
+PLACEMENT_ACTIONS = ('cycle_next', 'cycle_previous')
+EVENTS = ('top', 'left', 'right', 'toggle_visibility', 'observatory', 'cycle_next', 'cycle_previous')
 
 
 class DesktopBridge:
@@ -24,10 +28,16 @@ class DesktopBridge:
         self.available = False
         self.events = queue.Queue()
         self.labels = {}
+        self.actions = None
         self.attached = False
         self.want_shortcuts = False
         self.next_poll = 0
         self.next_attach = 0
+        self.signature = None
+        self.changed_at = 0
+        self.legacy_v1 = False
+        self.attach_failures = 0
+        self.partial_since = None
         self.connection = None
 
     def call(self, method, signature=None, args=()):
@@ -46,34 +56,71 @@ class DesktopBridge:
     def refresh(self, force=False):
         if not force and time.monotonic() < self.next_poll:
             return self.data
-        self.next_poll = time.monotonic() + .1
         try:
             data = json.loads(self.call('Snapshot')[0])
+            # Poll fast only while focus, windows or the pointer move; an idle
+            # desktop needs a few snapshots per second, not ten.
+            signature = (data.get('foreground'), data.get('pointer'),
+                         tuple((w.get('id'), tuple(w.get('client') or ()), w.get('minimized'))
+                               for w in data.get('windows', [])))
+            stamp = time.monotonic()
+            if signature != self.signature:
+                self.signature, self.changed_at = signature, stamp
+            self.next_poll = stamp + (.1 if stamp - self.changed_at < 2 or data.get('events') else .35)
             if data.get('version') != 1:
                 raise ValueError('Unsupported desktop protocol')
             now = time.monotonic()
+            missing = set(self.actions or PLACEMENT_ACTIONS) - set(self.labels)
             if self.want_shortcuts and (not self.attached or
-                    (not self.labels and now >= self.next_attach)):
+                    (missing and now >= self.next_attach)):
                 # A failed grab can be transient during login or stale-binding
                 # cleanup. Keep ownership, but retry without busy polling or
                 # re-grabbing shortcuts that already work.
-                self.next_attach = now + 3
                 attached = json.loads(self.call('Attach')[0])
+                if 'top' in attached['labels'] and self.legacy_v1 is not None:
+                    # A v1 extension answered a retry: never hold its arrow
+                    # keys. The hotkey owner switches to named shortcuts.
+                    self.call('Detach')
+                    self.legacy_v1, self.want_shortcuts = True, False
+                    attached = dict(attached, labels={})
                 self.labels = attached['labels']
-                self.attached = True
+                self.actions = attached.get('actions')
+                self.attached = bool(self.labels) or not self.legacy_v1
                 data.update(attached)
+                self._schedule_attach(now)
             elif self.attached:
                 self.labels = data.get('labels', {})
             for event in data.get('events', []):
-                if event in ('top', 'left', 'right', 'toggle_visibility', 'cycle_next', 'cycle_previous'):
+                if event in EVENTS:
                     self.events.put(event)
             self.data, self.available, self.error = data, True, data.get('error')
         except Exception:
             # A compositor restart invalidates all window IDs and shortcut claims.
             self.data, self.available, self.attached, self.labels = {}, False, False, {}
+            self.attach_failures, self.partial_since = 0, None
             self.error = 'Integración GNOME no disponible; instala y activa la extensión de tiamos.'
             self.next_poll = time.monotonic() + 3
         return self.data
+
+    def _schedule_attach(self, now):
+        """Retry missing shortcuts without re-grabbing working ones forever.
+
+        Every Attach releases and grabs all groups again, and GNOME Shell keeps
+        an entry per grab. With nothing held (a login or cleanup race), retries
+        back off from 3 s to a minute. With some groups held, a key that stays
+        occupied for two minutes is left to the menus.
+        """
+        missing = set(self.actions or PLACEMENT_ACTIONS) - set(self.labels)
+        if not missing:
+            self.attach_failures, self.partial_since = 0, None
+            self.next_attach = float('inf')
+        elif self.labels:
+            self.partial_since = self.partial_since if self.partial_since is not None else now
+            self.next_attach = now + 3 if now - self.partial_since < 120 else float('inf')
+        else:
+            self.partial_since = None
+            self.next_attach = now + min(60, 3 * 2 ** self.attach_failures)
+            self.attach_failures += 1
 
     def close(self):
         if self.attached:
@@ -86,6 +133,7 @@ class DesktopBridge:
         self.connection = None
         self.available = self.attached = self.want_shortcuts = False
         self.labels = {}
+        self.actions = None
 
 
 _bridges = threading.local()
@@ -160,21 +208,39 @@ class LinuxHotkeys:
             self.bridge.call('Detach')
             self.bridge.want_shortcuts = self.bridge.attached = False
             self.bridge.labels = {}
-            try:
-                from linux_legacy_shortcuts import LegacyShortcuts
-                self.legacy = LegacyShortcuts(self.bridge.connection, self.events)
-            except Exception as error:
-                self.compatibility_error = str(error)
+            self._start_legacy()
+        elif self.bridge.attached and self.bridge.actions is None:
+            # Extension v2 grabs only the placement keys until the next login.
+            # Deliver the newer actions through named custom shortcuts meanwhile.
+            from linux_legacy_shortcuts import ACTIONS
+            self._start_legacy({action: key for action, key in ACTIONS.items() if action not in PLACEMENT_ACTIONS})
+
+    def _start_legacy(self, actions=None):
+        try:
+            from linux_legacy_shortcuts import LegacyShortcuts
+            self.legacy = LegacyShortcuts(self.bridge.connection, self.events, actions)
+        except Exception as error:
+            self.compatibility_error = str(error)
 
     @property
     def labels(self):
-        return self.legacy.labels if self.legacy else self.bridge.labels
+        if not self.legacy:
+            return self.bridge.labels
+        return {**self.bridge.labels, **self.legacy.labels} if self.bridge.attached else self.legacy.labels
 
     @property
     def error(self):
-        return self.compatibility_error or self.bridge.error
+        return self.compatibility_error or (self.legacy.error if self.legacy else None) or self.bridge.error
 
     def poll(self):
+        if self.bridge.legacy_v1 is True:
+            # v1 needs every action through named shortcuts, including the
+            # placement pair a v2-style subset would have left out.
+            self.bridge.legacy_v1 = None
+            if self.legacy:
+                self.legacy.close()
+                self.legacy = None
+            self._start_legacy()
         if self.legacy:
             self.legacy.poll()
         self.bridge.refresh()

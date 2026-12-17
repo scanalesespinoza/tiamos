@@ -136,14 +136,24 @@ def inside(folder):
             return json.loads(run([*app, 'status']).stdout)
         blocked = until(lambda: (s if (s := status()).get('chats') == 2 and s.get('hotkey_error') else None),
                         'Monitor did not report the real shortcut conflict')
-        assert blocked['hotkeys'] == {}
+        # Groups are independent: the blocked placement pair never takes the
+        # visibility and observatory shortcuts down with it.
+        assert set(blocked['hotkeys']) == {'toggle_visibility', 'observatory'}, blocked['hotkeys']
         time.sleep(3.2)
-        assert status()['hotkeys'] == {}, 'Monitor stole an occupied shortcut'
+        assert 'cycle_next' not in status()['hotkeys'], 'Monitor stole an occupied shortcut'
         assert call('org.gnome.Shell', '/org/gnome/Shell', 'org.gnome.Shell',
                     'UngrabAccelerator', '(u)', (blocker,))[0]
-        data = until(lambda: (s if (s := status()).get('chats') == 2 and len(s.get('hotkeys', {})) == 2 else None),
+        data = until(lambda: (s if (s := status()).get('chats') == 2 and len(s.get('hotkeys', {})) == 4 else None),
                      'Monitor did not recover shortcuts after the conflict cleared')
         assert data['pid'] == blocked['pid'], 'Shortcut recovery restarted the monitor'
+        # A finished turn moves its companion behind a divider, after the active group.
+        with (codex/f'{identities[1]}.jsonl').open('a') as stream:
+            stream.write(json.dumps({'timestamp': dt.datetime.now(dt.timezone.utc).isoformat(), 'type': 'event_msg',
+                'payload': {'type': 'task_complete', 'turn_id': 'local-smoke'}})+'\n')
+        grouped = until(lambda: (s if (s := status())['groups']['inactive'] == [identities[1]]
+                                 and s['groups']['divider'] else None), 'Finished session was not grouped')
+        assert grouped['groups']['active'] == [identities[0]]
+        assert grouped['windows'][identities[0]][0] < grouped['windows'][identities[1]][0], 'Active group is not first'
         assert not data['hotkey_error']
         assert data['capabilities']['desktop_mode'] == 'gnome'
         for index, record in enumerate(records):
@@ -154,10 +164,11 @@ def inside(folder):
             assert data['sizes'][identities[1-index]] == [89, 76]
         # Use the advertised bindings after automatic conflict recovery.
         keysyms = {'Super': 0xffeb, 'Ctrl': 0xffe3, 'Alt': 0xffe9, 'Shift': 0xffe1,
-                   'Page_Up': 0xff55, 'Page_Down': 0xff56}
+                   'Page_Up': 0xff55, 'Page_Down': 0xff56, 'Enter': 0xff0d, 'F': ord('f')}
         def shortcut(action):
             keys([keysyms[part] for part in data['hotkeys'][action].split('+')])
-        assert data['hotkeys'] == {'cycle_next': 'Ctrl+Alt+Page_Down', 'cycle_previous': 'Ctrl+Alt+Page_Up'}
+        assert data['hotkeys'] == {'cycle_next': 'Ctrl+Alt+Page_Down', 'cycle_previous': 'Ctrl+Alt+Page_Up',
+                                   'toggle_visibility': 'Ctrl+Alt+Enter', 'observatory': 'Ctrl+Alt+F'}
         for action, modes in [('cycle_next', ('left', 'bottom', 'right', 'top')),
                               ('cycle_previous', ('right', 'bottom', 'left', 'top'))]:
             for mode in modes:
@@ -168,6 +179,26 @@ def inside(folder):
                     bottom = placed['layout_area'][3]
                     assert all(placed['windows'][ident][1]+placed['sizes'][ident][1] == bottom-12
                                for ident in identities), 'Bottom layout is not aligned with work area'
+        # The observatory replaces the floating avatars while it is open.
+        shortcut('observatory')
+        shown = until(lambda: (s if (s := status())['observatory']['visible'] else None), 'Observatory did not open')
+        until(lambda: not any(status()['visible'].values()), 'Floating avatars stayed above the observatory')
+        assert shown['observatory']['fullscreen'] and shown['observatory']['selected'] in identities
+        if os.environ.get('TIAMOS_SMOKE_SCREENSHOT') and shutil.which('import') and shutil.which('xwininfo'):
+            # Optional visual evidence. Rootless XWayland has no readable root
+            # window, so capture the observatory's own X window.
+            time.sleep(1.5)
+            tree = run(['xwininfo', '-root', '-tree']).stdout
+            found = re.search(r'(0x[0-9a-f]+) "tiamos · Observatorio de agentes"', tree)
+            if found:
+                run(['import', '-window', found.group(1), os.environ['TIAMOS_SMOKE_SCREENSHOT']])
+        shortcut('observatory')
+        until(lambda: not status()['observatory']['visible'], 'Observatory did not close')
+        until(lambda: all(status()['visible'].values()), 'Avatars did not return after the observatory')
+        shortcut('toggle_visibility')
+        until(lambda: status()['hidden'] and not any(status()['visible'].values()), 'Visibility shortcut did not hide')
+        shortcut('toggle_visibility')
+        until(lambda: not status()['hidden'] and all(status()['visible'].values()), 'Visibility shortcut did not show')
         # Double-click the active avatar with XTest on the isolated XWayland display.
         import ctypes
         x11, xtst = ctypes.CDLL('libX11.so.6'), ctypes.CDLL('libXtst.so.6')
@@ -205,26 +236,27 @@ def inside(folder):
         until(lambda: status().get('capabilities', {}).get('desktop_mode') == 'portable-beta',
               'Unavailable extension left stale capability claims')
         run(['gsettings', 'set', 'org.gnome.shell', 'enabled-extensions', "['agentlings@agentlings.local']"])
-        until(lambda: status().get('capabilities', {}).get('desktop_mode') == 'gnome' and len(status().get('hotkeys', {})) == 2,
+        until(lambda: status().get('capabilities', {}).get('desktop_mode') == 'gnome' and len(status().get('hotkeys', {})) == 4,
               'Monitor did not recover its desktop integration')
         run([*app, 'off'])
         owner = DesktopBridge(); owner.want_shortcuts = True
-        assert len(owner.refresh(force=True)['labels']) == 2, 'Shortcuts not released on shutdown'
+        assert len(owner.refresh(force=True)['labels']) == 4, 'Shortcuts not released on shutdown'
         owner.close()
         crash = subprocess.Popen([sys.executable, '-c',
             'import time; from linux_desktop import DesktopBridge; b=DesktopBridge(); '
             'b.want_shortcuts=True; print(len(b.refresh(force=True)["labels"]), flush=True); time.sleep(60)'],
             cwd=ROOT, stdout=subprocess.PIPE, stderr=log, text=True)
         processes.append(crash)
-        assert crash.stdout.readline().strip() == '2'
+        assert crash.stdout.readline().strip() == '4'
         crash.kill(); crash.wait(timeout=5); crash.stdout.close()
         replacement = DesktopBridge(); replacement.want_shortcuts = True
-        until(lambda: len(replacement.refresh(force=True).get('labels', {})) == 2, 'Crash left shortcut reservations')
+        until(lambda: len(replacement.refresh(force=True).get('labels', {})) == 4, 'Crash left shortcut reservations')
         replacement.close()
         call(remote, session, iface, 'Stop')
         print(json.dumps({'gnome_wayland': True, 'exact_tabs': True, 'focus_sizing': True,
             'minimize_restore': True, 'docking': True, 'follow_geometry': True,
             'global_shortcuts': True, 'shortcut_conflict_recovery': True,
+            'visibility_shortcut': True, 'observatory': True, 'activity_groups': True,
             'shortcut_cleanup': True, 'crash_cleanup': True, 'reconnection': True}))
     finally:
         try:
