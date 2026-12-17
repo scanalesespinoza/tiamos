@@ -151,8 +151,6 @@ class DetailsCard:
         self.profile = False
         self.graphical = True
         self.hover_suspended = False
-        # Another window (for example the attention inbox) can block hover cards.
-        self.blocked = lambda: False
         self.window = tk.Toplevel(root)
         self.window.withdraw()
         self.window.title('tiamos · Detalles')
@@ -231,6 +229,10 @@ class DetailsCard:
         if self.leave_pending:
             self.root.after_cancel(self.leave_pending)
             self.leave_pending = None
+
+    def blocked(self):
+        """Another window (for example the attention inbox) can block hover cards."""
+        return False
 
     def request(self, ident):
         self.cancel_leave()
