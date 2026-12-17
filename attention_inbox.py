@@ -16,9 +16,14 @@ def fold(text):
 def filter_rows(rows, query='', kind='all'):
     """Rows whose session or reason contains every word of ``query``, of ``kind``."""
     words = fold(query).split()
-    return [row for row in rows
-            if (kind == 'all' or row.get('kind') == kind)
-            and all(word in fold(f"{row.get('session', '')} {row.get('reason', '')}") for word in words)]
+    result = []
+    for row in rows:
+        if kind != 'all' and row.get('kind') != kind:
+            continue
+        text = fold(f"{row.get('session', '')} {row.get('reason', '')}") if words else ''
+        if all(word in text for word in words):
+            result.append(row)
+    return result
 
 
 def counter_text(shown, total):
@@ -45,6 +50,9 @@ class AttentionWindow:
         self.before_show()
         if self.window is None:
             self._build()
+        else:
+            # Every opening starts unfiltered, so an old search never hides new notices.
+            self._clear_filters()
         self.window.deiconify()
         self.window.lift()
         self.refresh()
@@ -73,12 +81,6 @@ class AttentionWindow:
         self.kind_box.pack(side='left')
         self.counter = tk.StringVar(master=self.window)
         ttk.Label(tools, textvariable=self.counter).pack(side='right')
-        # Filtering re-renders the rows already read: it never reads sessions again.
-        self.query.trace_add('write', lambda *_: self._render())
-        self.kind_box.bind('<<ComboboxSelected>>', lambda _: (self._render(), self.tree.focus_set()))
-        self.search.bind('<Down>', self._to_list)
-        self.search.bind('<Return>', self._to_list)
-        self.search.bind('<Escape>', self._escape_search)
         body = ttk.Frame(self.window)
         body.pack(fill='both', expand=True, padx=14)
         self.tree = ttk.Treeview(body, columns=('session', 'reason', 'age'), show='headings', selectmode='browse')
@@ -94,9 +96,18 @@ class AttentionWindow:
         self.tree.bind('<Control-Return>', lambda _: self.mark_seen())
         self.tree.bind('<Double-1>', self._double_click)
         self.tree.bind('<Up>', self._from_top)
-        self.window.bind('<Control-f>', lambda _: self._focus_search())
-        self.window.bind('<Control-F>', lambda _: self._focus_search())
-        self.window.bind('<Escape>', lambda _: self.window.withdraw())
+        # Filtering re-renders the rows already read: it never reads sessions again.
+        # Traced only once the list exists, so a prefilled value cannot render early.
+        self.query.trace_add('write', lambda *_: self._render())
+        self.kind_box.bind('<<ComboboxSelected>>', lambda _: (self._render(), self.tree.focus_set()))
+        self.search.bind('<Down>', self._to_list)
+        self.search.bind('<Return>', self._to_list)
+        for sequence in ('<Control-f>', '<Control-F>', '<Command-f>'):
+            try:
+                self.window.bind(sequence, lambda _: self._focus_search())
+            except tk.TclError:
+                pass  # <Command-*> exists only on macOS
+        self.window.bind('<Escape>', self._escape)
         self.window.bind('<Control-Return>', lambda _: self.mark_seen())
         self.message = tk.StringVar()
         # Footer and message are packed at the bottom before the list, so a small
@@ -133,12 +144,24 @@ class AttentionWindow:
             return self._focus_search()
         return None
 
-    def _escape_search(self, _event=None):
-        if self.query.get():
-            self.query.set('')
+    def filtered(self):
+        return bool(self.query.get().strip()) or self.kind() != 'all'
+
+    def _clear_filters(self):
+        self.kind_choice.set(self.kind_labels['all'])
+        self.query.set('')  # renders through the trace
+        self._render()
+
+    def _escape(self, _event=None):
+        """Esc anywhere: first remove the search and the type filter, then close."""
+        if self.filtered():
+            self._clear_filters()
+            self.search.focus_set()
             return 'break'
         self.window.withdraw()
         return 'break'
+
+    _escape_search = _escape
 
     def refresh(self):
         if not self.visible():
@@ -152,7 +175,7 @@ class AttentionWindow:
         self._render()
 
     def _render(self):
-        if self.window is None:
+        if self.window is None or not hasattr(self, 'tree'):
             return
         rows = filter_rows(self.all_rows, self.query.get(), self.kind())
         self.counter.set(counter_text(len(rows), len(self.all_rows)))
@@ -188,7 +211,8 @@ class AttentionWindow:
         elif not self.rows:
             total = len(self.all_rows)
             message = (f"Ningún aviso coincide con la búsqueda o el filtro. Hay {total} "
-                       f"{'aviso pendiente' if total == 1 else 'avisos pendientes'} en total; Esc limpia la búsqueda.")
+                       f"{'aviso pendiente' if total == 1 else 'avisos pendientes'} en total; "
+                       "Esc quita la búsqueda y el filtro.")
         elif row and row['kind'] == 'input':
             message = 'Esta solicitud sigue pendiente. Responde en la terminal; verla no la resuelve.'
         elif row and row['stale']:

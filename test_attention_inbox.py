@@ -144,6 +144,21 @@ class AttentionWindowTests(unittest.TestCase):
         self.window._escape_search()
         self.assertFalse(self.window.visible(), 'Esc on an empty search closes the inbox')
 
+    def test_escape_from_list_clears_filters_and_reopening_starts_unfiltered(self):
+        self.rows[:] = sample()
+        self.window.show()
+        self.window.query.set('landing')
+        self.window._to_list()
+        self.window._escape()
+        self.assertEqual((self.window.query.get(), self.window.kind()), ('', 'all'))
+        self.assertTrue(self.window.visible(), 'The first Esc only removes the filters')
+        self.window.kind_choice.set('Turno interrumpido')
+        self.window._render()
+        self.assertIn('Esc quita la búsqueda y el filtro', self.window.message.get())
+        self.window.window.withdraw()  # closed with the window manager, filter still set
+        self.window.show()
+        self.assertEqual(self.window.counter.get(), '3 avisos', 'Reopening shows every notice')
+
 
 if __name__ == '__main__':
     unittest.main()
