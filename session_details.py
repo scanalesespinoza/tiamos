@@ -68,6 +68,9 @@ def details_text(chat, now=None):
     if unavailable:
         phase = 'Última fase observada · ' + phase
     lines = [phase, observed]
+    if terminal.get('elevated') and not activity:
+        lines = ['CLI administrativo detectado en tu escritorio.',
+                 'Su actividad interna no está disponible; selecciona su pestaña para revisarla.']
     if duration:
         lines.append(duration)
     count = activity.get('action_count', 0)
@@ -131,7 +134,7 @@ class DetailsCard:
         self.hover_suspended = False
         self.window = tk.Toplevel(root)
         self.window.withdraw()
-        self.window.title('Agentlings · Detalles')
+        self.window.title('tiamos · Detalles')
         self.window.overrideredirect(True)
         self.window.attributes('-topmost', True)
         self.window.configure(bg='#111925', highlightthickness=1, highlightbackground='#537389')
