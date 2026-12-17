@@ -1,3 +1,4 @@
+import os
 import unittest
 
 from observatory import (EventFeed, QUIET_AFTER, area_totals, blend, build_map, condition, group_by_project,
@@ -69,6 +70,7 @@ def resource(path, access, at, **extra):
     return dict(path=path, last_access=access, last_at=at, **{access: 1}, **extra)
 
 
+@unittest.skipIf(os.name == 'nt', 'POSIX path fixtures; Windows uses native paths')
 class FilesystemMapTests(unittest.TestCase):
     def test_tree_groups_projects_outside_paths_and_services(self):
         sessions = [{'id': 'a', 'cwd': '/w/git/one', 'resources': [

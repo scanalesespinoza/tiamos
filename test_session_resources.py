@@ -40,6 +40,7 @@ class CommandPathTests(unittest.TestCase):
         self.assertEqual(command_paths('cat README.md', None), [])
         self.assertEqual(command_paths('echo "unterminated', self.base), [])
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX path fixtures; Windows uses native paths')
     def test_patch_headers(self):
         patch = '*** Begin Patch\n*** Update File: src/app.py\n@@\n*** Add File: new.txt\n*** End Patch'
         self.assertEqual(patch_paths(patch, '/w'), [('/w/src/app.py', 'write'), ('/w/new.txt', 'write')])
@@ -58,6 +59,7 @@ class ResourceLogTests(unittest.TestCase):
         self.assertEqual(set(log.items), {'/w/b', '/w/c', '/w/d'})
         self.assertEqual(log.summary()[0]['path'], '/w/d')
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX path fixtures; Windows uses native paths')
     def test_tools_web_and_mcp_identities_only(self):
         log = ResourceLog()
         log.set_cwd('/w')
@@ -77,6 +79,7 @@ class ResourceLogTests(unittest.TestCase):
 
 
 class ReaderIntegrationTests(unittest.TestCase):
+    @unittest.skipIf(os.name == 'nt', 'POSIX path fixtures; Windows uses native paths')
     def test_codex_items_and_calls_feed_resources(self):
         activity = Activity()
         activity.observe({'type': 'session_meta', 'payload': {'cwd': '/w'}}, stamp(0))
