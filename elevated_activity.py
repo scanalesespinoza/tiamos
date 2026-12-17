@@ -120,12 +120,13 @@ MAX_SESSION_BYTES = 64 * 1024
 
 
 class ClaudeActivity:
-    provider = 'claude'
     """Claude CLI keeps one metadata file per live process, so no text correlation is needed.
 
     The record must match the process identity (pid, interactive CLI, start time), and the
     transcript must be a single file under the root config dir. Anything else stays unknown.
     """
+
+    provider = 'claude'
 
     def __init__(self, home=Path('/root/.claude')):
         self.home = Path(home)
@@ -135,10 +136,13 @@ class ClaudeActivity:
         path = self.home/'sessions'/f"{int(record['pid'])}.json"
         # No symlinks or special files, and a size limit that holds for the read itself.
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-        with os.fdopen(fd, 'rb') as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        try:
+            # Check before wrapping: fdopen refuses a directory without closing fd.
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
                 return None
-            raw = stream.read(MAX_SESSION_BYTES + 1)
+            raw = os.read(fd, MAX_SESSION_BYTES + 1)
+        finally:
+            os.close(fd)
         if len(raw) > MAX_SESSION_BYTES:
             return None
         data = json.loads(raw)
