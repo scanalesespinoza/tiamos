@@ -161,6 +161,17 @@ class ElevatedSessions:
         return []
 
 
+def enrich_safely(reader, sessions):
+    """One provider's missing, locked or malformed state must not hide the other's activity."""
+    try:
+        reader.enrich(sessions)
+    except Exception as error:
+        print(f'{type(reader).__name__}: {type(error).__name__}', file=sys.stderr, flush=True)
+        for record in sessions:
+            if record.get('provider') == getattr(reader, 'provider', None):
+                record.pop('chat', None)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--uid', required=True, type=int)
@@ -182,10 +193,7 @@ def main():
         data = collect(args.uid)
         for reader in readers:
             # One provider's missing or locked state must not hide the other's activity.
-            try:
-                reader.enrich(data['sessions'])
-            except (OSError, ValueError, sqlite3.Error):
-                pass
+            enrich_safely(reader, data['sessions'])
         write_feed(feed_path(args.uid), data, account.pw_gid)
         if args.once:
             return

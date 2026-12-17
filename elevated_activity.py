@@ -8,8 +8,11 @@ leave it. Missing or ambiguous evidence deliberately yields unknown.
 from collections import deque
 from contextlib import closing
 import json
+import os
 from pathlib import Path
 import sqlite3
+import stat
+import uuid
 
 from claude_trace import ClaudeTrace, valid_session
 from session_activity import safe_preview, text_content
@@ -31,6 +34,7 @@ def unique_match(stream, messages):
 
 
 class CodexActivity:
+    provider = 'codex'
     def __init__(self, home=Path('/root/.codex')):
         self.home = Path(home)
         self.traces = {}
@@ -110,6 +114,7 @@ MAX_SESSION_BYTES = 64 * 1024
 
 
 class ClaudeActivity:
+    provider = 'claude'
     """Claude CLI keeps one metadata file per live process, so no text correlation is needed.
 
     The record must match the process identity (pid, interactive CLI, start time), and the
@@ -121,50 +126,71 @@ class ClaudeActivity:
         self.traces = {}
 
     def session(self, record):
-        path = self.home/'sessions'/f"{record['pid']}.json"
-        if path.stat().st_size > MAX_SESSION_BYTES:
+        path = self.home/'sessions'/f"{int(record['pid'])}.json"
+        # No symlinks or special files, and a size limit that holds for the read itself.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return None
+            raw = stream.read(MAX_SESSION_BYTES + 1)
+        if len(raw) > MAX_SESSION_BYTES:
             return None
-        data = json.loads(path.read_text())
+        data = json.loads(raw)
         return data if isinstance(data, dict) and valid_session(data, record) else None
 
     def enrich(self, records):
         live = set()
+        used = set()
         for record in records:
             if record['provider'] != 'claude':
                 continue
             try:
-                data = self.session(record)
-            except (OSError, ValueError):
-                continue
-            if not data:
-                continue
-            session_id = data['sessionId']
-            paths = list((self.home/'projects').glob(f'*/{session_id}.jsonl'))
-            trace = self.traces.get(session_id)
-            if len(paths) == 1 and (trace is None or trace.path != paths[0]):
-                trace = self.traces[session_id] = ClaudeTrace(paths[0], session_id)
-            if trace is not None:
-                try:
-                    trace.read()
-                except OSError:
-                    trace = None
-            live.add(session_id)
-            activity = trace.activity.summary() if trace else {}
-            status = data.get('status')
-            if status in CLAUDE_WORKING:
-                state = 'working'
-            elif status in CLAUDE_WAITING:
-                state, activity['phase'] = 'working', 'Esperando intervención'
-            elif status == 'idle':
-                state = 'sleeping'
-            elif trace is not None:
-                state = 'working' if trace.active else 'sleeping'
-            else:
-                continue
-            # A name the user set (/rename) wins over the transcript's generated title.
-            named = data.get('name') if data.get('nameSource') == 'user' else ''
-            title = named or (trace.title if trace else '') or data.get('name') or 'Claude'
-            record['chat'] = {'id': f'claude:{session_id}', 'title': safe_preview(title, 100),
-                'project': safe_preview(Path(data.get('cwd') or '').name, 60),
-                'state': state, 'activity': activity}
+                self._enrich_one(record, live, used)
+            except Exception:
+                # A format change in one session must not take the observer down.
+                record.pop('chat', None)
         self.traces = {k: v for k, v in self.traces.items() if k in live}
+
+    def _enrich_one(self, record, live, used):
+        try:
+            data = self.session(record)
+        except (OSError, ValueError):
+            return
+        if not data:
+            return
+        session_id = str(uuid.UUID(data['sessionId']))
+        paths = list((self.home/'projects').glob(f'*/{session_id}.jsonl'))
+        trace = self.traces.get(session_id)
+        if len(paths) == 1 and (trace is None or trace.path != paths[0]):
+            trace = self.traces[session_id] = ClaudeTrace(paths[0], session_id)
+        if trace is not None:
+            try:
+                trace.read()
+            except OSError:
+                trace = None
+        live.add(session_id)
+        activity = trace.activity.summary() if trace else {}
+        status = data.get('status') if isinstance(data.get('status'), str) else None
+        if status in CLAUDE_WORKING:
+            state = 'working'
+        elif status in CLAUDE_WAITING:
+            state, activity['phase'] = 'working', 'Esperando intervención'
+        elif status == 'idle':
+            state = 'sleeping'
+        elif trace is not None:
+            state = 'working' if trace.active else 'sleeping'
+        else:
+            return
+        # A name the user set (/rename) wins over the transcript's generated title.
+        name = data.get('name') if isinstance(data.get('name'), str) else ''
+        named = name if data.get('nameSource') == 'user' else ''
+        title = named or (trace.title if trace else '') or name or 'Claude'
+        cwd = data.get('cwd') if isinstance(data.get('cwd'), str) else ''
+        # The same session resumed in two terminals keeps two distinct avatars.
+        ident = f'claude:{session_id}'
+        if ident in used:
+            ident = f"claude:{session_id}:{int(record['pid'])}"
+        used.add(ident)
+        record['chat'] = {'id': ident, 'title': safe_preview(title, 100),
+            'project': safe_preview(Path(cwd).name, 60),
+            'state': state, 'activity': activity}
