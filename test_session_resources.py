@@ -16,24 +16,28 @@ class CommandPathTests(unittest.TestCase):
     def setUp(self):
         self.folder = tempfile.TemporaryDirectory()
         self.base = self.folder.name
-        os.makedirs(os.path.join(self.base, 'src'))
+        os.makedirs(self.path('src'))
         for name in ('src/app.py', 'README.md'):
             open(os.path.join(self.base, name), 'w').close()
 
     def tearDown(self):
         self.folder.cleanup()
 
+    def path(self, relative):
+        # Expected paths are normalised exactly like the reader's (native separators).
+        return os.path.normpath(os.path.join(self.base, relative))
+
     def test_only_existing_paths_and_redirections_are_reported(self):
         found = dict(command_paths('cat README.md src/app.py "no such.txt" -n > out.log', self.base))
-        self.assertEqual(found, {os.path.join(self.base, 'README.md'): 'read',
-                                 os.path.join(self.base, 'src/app.py'): 'read',
-                                 os.path.join(self.base, 'out.log'): 'write'})
+        self.assertEqual(found, {self.path('README.md'): 'read',
+                                 self.path('src/app.py'): 'read',
+                                 self.path('out.log'): 'write'})
 
     def test_verbs_classify_access_and_argument_lists_unwrap_shells(self):
         self.assertEqual(command_paths(['bash', '-lc', 'rg TODO src && rm README.md'], self.base),
-                         [(os.path.join(self.base, 'src'), 'search'), (os.path.join(self.base, 'README.md'), 'write')])
+                         [(self.path('src'), 'search'), (self.path('README.md'), 'write')])
         self.assertEqual(command_paths('python3 -m pytest src/app.py', self.base),
-                         [(os.path.join(self.base, 'src/app.py'), 'run')])
+                         [(self.path('src/app.py'), 'run')])
 
     def test_urls_flags_and_relative_paths_without_base_are_ignored(self):
         self.assertEqual(command_paths('curl https://example.com/a.json -o-', self.base), [])
@@ -95,6 +99,7 @@ class ReaderIntegrationTests(unittest.TestCase):
         self.assertEqual(resources['/w/src/c.py']['errors'], 1)
         self.assertEqual(resources['/w/d.py']['write'], 1)
 
+    @unittest.skipIf(os.name == 'nt', 'POSIX path fixtures; Windows uses native paths')
     def test_claude_tool_results_mark_errors(self):
         trace = ClaudeTrace('/nonexistent', 's')
         base = {'sessionId': 's', 'cwd': '/w', 'timestamp': '2026-11-27T12:00:00Z'}
