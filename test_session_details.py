@@ -107,6 +107,15 @@ class PointerReconciliationTests(unittest.TestCase):
         self.assertIsNone(self.card.ident)
         self.card.refresh.assert_not_called()
 
+    def test_blocking_window_prevents_new_hover_cards(self):
+        self.card.show = Mock()
+        self.card.blocked = lambda: True
+        self.card.request('a')
+        self.assertFalse(self.card.root.jobs, 'No hover card while the inbox is open')
+        self.card.blocked = lambda: False
+        self.card.request('a')
+        self.assertTrue(self.card.root.jobs)
+
     def test_menu_cancels_hover_and_blocks_timers_until_dismissal(self):
         self.card.root.point = (120, 120)
         self.card.refresh = Mock()

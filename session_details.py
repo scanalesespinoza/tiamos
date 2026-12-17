@@ -230,9 +230,13 @@ class DetailsCard:
             self.root.after_cancel(self.leave_pending)
             self.leave_pending = None
 
+    def blocked(self):
+        """Another window (for example the attention inbox) can block hover cards."""
+        return False
+
     def request(self, ident):
         self.cancel_leave()
-        if self.hover_suspended or any(entry.get('drag') for entry in self.entries.values()) or self.pinned or ident == self.ident or ident == self.target:
+        if self.hover_suspended or self.blocked() or any(entry.get('drag') for entry in self.entries.values()) or self.pinned or ident == self.ident or ident == self.target:
             return
         self.cancel_request()
         self.target = ident
