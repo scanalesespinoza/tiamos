@@ -221,13 +221,14 @@ class ClaudeActivityTests(unittest.TestCase):
 
     def test_directory_in_place_of_metadata_leaks_no_descriptor(self):
         (self.home/'sessions'/'20.json').mkdir()
-        before = len(os.listdir('/proc/self/fd'))
+        fds = '/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'  # Linux, macOS
+        before = len(os.listdir(fds))
         activity = ClaudeActivity(self.home)
         for _ in range(20):
             row = self.record()
             activity.enrich([row])
             self.assertNotIn('chat', row)
-        self.assertLessEqual(len(os.listdir('/proc/self/fd')), before)
+        self.assertLessEqual(len(os.listdir(fds)), before)
 
     def test_session_resumed_in_two_terminals_keeps_two_ids(self):
         self.session(status='busy')
