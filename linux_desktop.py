@@ -233,8 +233,13 @@ class LinuxHotkeys:
         return self.compatibility_error or (self.legacy.error if self.legacy else None) or self.bridge.error
 
     def poll(self):
-        if self.bridge.legacy_v1 is True and not self.legacy:
+        if self.bridge.legacy_v1 is True:
+            # v1 needs every action through named shortcuts, including the
+            # placement pair a v2-style subset would have left out.
             self.bridge.legacy_v1 = None
+            if self.legacy:
+                self.legacy.close()
+                self.legacy = None
             self._start_legacy()
         if self.legacy:
             self.legacy.poll()

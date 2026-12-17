@@ -120,6 +120,10 @@ def altgr_types_text(key):
     """Whether AltGr+key types a character in the current Windows keyboard layout."""
     try:
         user = C.WinDLL('user32')
+        # Keyboard layout handles are pointer sized; never truncate them to int.
+        user.GetKeyboardLayout.restype = W.HKL
+        user.MapVirtualKeyExW.argtypes = [W.UINT, W.UINT, W.HKL]
+        user.ToUnicodeEx.argtypes = [W.UINT, W.UINT, C.POINTER(C.c_ubyte), W.LPWSTR, C.c_int, W.UINT, W.HKL]
         state = (C.c_ubyte * 256)()
         for vk in (0x11, 0x12, 0xA2, 0xA5):  # Ctrl, Alt, left Ctrl, right Alt (AltGr)
             state[vk] = 0x80

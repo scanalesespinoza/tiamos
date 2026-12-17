@@ -190,20 +190,25 @@ class LinuxDesktopTests(unittest.TestCase):
             if method == 'Detach':
                 return (None,)
             return (json.dumps({'version': 1, 'events': [], 'labels': {}}),)
+        subset = Mock(labels={'observatory': 'Ctrl+Alt+F'})
         legacy = Mock(labels={'cycle_next': 'Ctrl+Alt+Page_Down'})
         with patch('linux_desktop.bridge', return_value=fake), patch.object(fake, 'call', side_effect=call), \
              patch('platform_runtime.discovery_enabled', return_value=True), \
              patch('linux_legacy_shortcuts.clear_owned'), \
-             patch('linux_legacy_shortcuts.LegacyShortcuts', return_value=legacy) as factory, \
+             patch('linux_legacy_shortcuts.LegacyShortcuts', side_effect=[subset, legacy]) as factory, \
              patch('linux_desktop.time.monotonic') as clock:
             clock.return_value = 0
             hotkeys = LinuxHotkeys()
             self.assertEqual(len(attempts), 1)
+            # No labels and no action list: v1 or v2. The v2 subset starts first.
+            self.assertEqual(factory.call_args.args[2], {'toggle_visibility': 'Return', 'observatory': 'f'})
             clock.return_value = 4
             hotkeys.poll()
             self.assertIn('Detach', methods, 'The v1 arrow grabs must be released at once')
             hotkeys.poll()
-            factory.assert_called_once()
+            subset.close.assert_called_once()
+            self.assertEqual(factory.call_count, 2)
+            self.assertIsNone(factory.call_args.args[2], 'v1 needs every action, placement included')
             clock.return_value = 20
             hotkeys.poll()
         self.assertEqual(len(attempts), 2, 'No further Attach once named shortcuts took over')
