@@ -89,6 +89,7 @@ class ClaudeTrace:
         self.tools = {}
         self.touched = {}
         self.launches = {}
+        self.skipped = 0
         self.seen = deque(maxlen=512)
         self.activity.background.folder = str(self.path.parent / session_id / 'subagents')
 
@@ -135,13 +136,14 @@ class ClaudeTrace:
                 self.activity.background.notification(
                     self._text(attachment.get('prompt', attachment.get('content'))), stamp)
             return
-        message = record.get('message') or {}
-        content = message.get('content', []) if isinstance(message, dict) else []
+        # Every field is untrusted: a format change must never raise here.
+        message = record.get('message') if isinstance(record.get('message'), dict) else {}
+        content = message.get('content', [])
         blocks = content if isinstance(content, list) else []
         if kind == 'user':
             results = [block for block in blocks if isinstance(block, dict) and block.get('type') == 'tool_result']
             for block in results:
-                tool = block.get('tool_use_id')
+                tool = block.get('tool_use_id') if isinstance(block.get('tool_use_id'), str) else None
                 self.background_result(tool, block, record, stamp)
                 label = self.tools.pop(tool, 'Uso de herramientas')
                 if block.get('is_error'):
@@ -184,16 +186,19 @@ class ClaudeTrace:
                 if not isinstance(block, dict):
                     continue
                 if block.get('type') == 'tool_use':
-                    label = tool_category(block.get('name', ''), block.get('input') or {})
+                    inputs = block.get('input') if isinstance(block.get('input'), dict) else {}
+                    name = block.get('name') if isinstance(block.get('name'), str) else ''
+                    label = tool_category(name, inputs)
                     if len(self.tools) >= 256:
                         self.tools.pop(next(iter(self.tools)))
-                    self.tools[block.get('id')] = label
+                    if isinstance(block.get('id'), str):
+                        self.tools[block['id']] = label
                     self.background_launch(block, stamp)
-                    keys = self.activity.resources.tool(block.get('name', ''), block.get('input') or {}, stamp)
-                    if keys:
+                    keys = self.activity.resources.tool(name, inputs, stamp)
+                    if keys and isinstance(block.get('id'), str):
                         if len(self.touched) >= 256:
                             self.touched.pop(next(iter(self.touched)))
-                        self.touched[block.get('id')] = keys
+                        self.touched[block['id']] = keys
                     self.activity.phase = label
                     self.activity.updated_at = stamp.timestamp()
                 elif block.get('type') == 'thinking':
@@ -288,4 +293,9 @@ class ClaudeTrace:
                 except (ValueError, UnicodeDecodeError):
                     continue
                 if isinstance(record, dict):
-                    self.observe(record)
+                    try:
+                        self.observe(record)
+                    except Exception:
+                        # One malformed record is skipped and counted; it never
+                        # stops the reader or replays forever after a restart.
+                        self.skipped += 1

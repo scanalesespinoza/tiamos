@@ -191,6 +191,64 @@ class ClaudeActivityTests(unittest.TestCase):
         row, = self.enrich(self.record())
         self.assertNotIn('chat', row)
 
+    def test_malformed_metadata_and_transcripts_never_raise(self):
+        self.session(status=['busy'], cwd=5, name={'x': 1})
+        self.transcript({'type': 'assistant', 'sessionId': CLAUDE_SID, 'uuid': 'a1',
+                         'timestamp': '2026-11-21T10:00:00Z', 'message': ['not', 'a', 'dict']},
+                        {'type': 'assistant', 'sessionId': CLAUDE_SID, 'uuid': 'a2', 'timestamp': '2026-11-21T10:00:01Z',
+                         'message': {'content': [{'type': 'tool_use', 'id': ['x'], 'name': 5, 'input': 'text'}]}},
+                        {'type': 'user', 'sessionId': CLAUDE_SID, 'uuid': 'u1', 'timestamp': '2026-11-21T10:00:02Z',
+                         'message': {'content': [{'type': 'tool_result', 'tool_use_id': {'a': 1}}]}},
+                        {'type': 'user', 'sessionId': CLAUDE_SID, 'uuid': 'u2',
+                         'timestamp': '2026-11-21T10:00:03Z', 'message': {'content': 'Sigue con la oferta'}})
+        row, = self.enrich(self.record())
+        chat = row['chat']
+        self.assertEqual((chat['title'], chat['project'], chat['state']), ('Claude', '', 'working'),
+                         'A valid record after malformed ones is still read')
+
+    def test_symlinked_or_oversized_metadata_is_refused(self):
+        target = self.home/'elsewhere.json'
+        target.write_text(json.dumps({'pid': 20}))
+        (self.home/'sessions'/'20.json').symlink_to(target)
+        row, = self.enrich(self.record())
+        self.assertNotIn('chat', row)
+        (self.home/'sessions'/'20.json').unlink()
+        self.session(status='busy', padding='x' * (70 * 1024))
+        row, = self.enrich(self.record())
+        self.assertNotIn('chat', row)
+
+    def test_session_resumed_in_two_terminals_keeps_two_ids(self):
+        self.session(status='busy')
+        other = dict(self.record(), pid=21)
+        data = json.loads((self.home/'sessions'/'20.json').read_text())
+        (self.home/'sessions'/'21.json').write_text(json.dumps(dict(data, pid=21)))
+        with patch('claude_trace.linux_start_ticks', return_value=4242):
+            first, second = self.enrich(self.record(), other)
+        self.assertEqual(first['chat']['id'], f'claude:{CLAUDE_SID}')
+        self.assertEqual(second['chat']['id'], f'claude:{CLAUDE_SID}:21')
+
+    def test_one_failing_reader_keeps_the_other_providers_activity(self):
+        from elevated_sessions import enrich_safely
+
+        class Broken:
+            provider = 'claude'
+
+            def enrich(self, sessions):
+                sessions[1]['chat'] = {'id': 'partial'}
+                raise TypeError('format changed')
+
+        codex = dict(self.record('codex'), chat={'id': 'codex-1'})
+        claude = self.record()
+        with patch('sys.stderr'):
+            enrich_safely(Broken(), [codex, claude])
+        self.assertEqual(codex['chat'], {'id': 'codex-1'})
+        self.assertNotIn('chat', claude)
+
+    def test_activity_override_mounts_only_what_the_observer_reads(self):
+        source = (Path(__file__).resolve().parent/'scripts'/'install_observer.py').read_text()
+        self.assertIn('BindReadOnlyPaths=-/root/.codex -/root/.claude/sessions -/root/.claude/projects', source)
+        self.assertNotIn('-/root/.claude\\n', source)
+
     def test_enriched_feed_passes_desktop_validation(self):
         self.session(status='busy')
         data = {'version': 1, 'uid': 1000, 'heartbeat': 100, 'sessions': list(self.enrich(self.record()))}

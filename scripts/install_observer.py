@@ -44,7 +44,7 @@ def main():
     override.mkdir(exist_ok=True)
     activity_override = override/'activity.conf'
     if args.activity:
-        activity_override.write_text('[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I /usr/local/lib/agentlings-observer/observer.py --uid %i --activity\nProtectHome=tmpfs\nBindReadOnlyPaths=-/root/.codex -/root/.claude\n')
+        activity_override.write_text('[Service]\nExecStart=\nExecStart=/usr/bin/python3 -I /usr/local/lib/agentlings-observer/observer.py --uid %i --activity\nProtectHome=tmpfs\nBindReadOnlyPaths=-/root/.codex -/root/.claude/sessions -/root/.claude/projects\n')
     else:
         activity_override.unlink(missing_ok=True)
     subprocess.run(['systemd-analyze', 'verify', str(unit)], check=True)
