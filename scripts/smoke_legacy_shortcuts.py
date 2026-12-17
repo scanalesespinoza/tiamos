@@ -50,13 +50,24 @@ def inside():
     finally:
         shortcuts.close()
     assert parent.get_strv('custom-keybindings') == [other]
+    # An accelerator already used by another GNOME binding is not advertised.
+    wm = Gio.Settings.new('org.gnome.desktop.wm.keybindings')
+    wm.set_strv('switch-to-workspace-1', ['<Primary><Alt>f'])
+    shortcuts = LegacyShortcuts(connection, events, subset)
+    try:
+        assert shortcuts.labels == {'toggle_visibility': 'Ctrl+Alt+Enter'}, shortcuts.labels
+        assert 'Ctrl+Alt+F' in (shortcuts.error or '')
+        assert PREFIX+'observatory/' not in parent.get_strv('custom-keybindings')
+    finally:
+        shortcuts.close()
+        wm.reset('switch-to-workspace-1')
     # Startup cleanup also removes bindings left without a live receiver.
     stale = Gio.Settings.new_with_path(SCHEMA+'.custom-keybinding', PREFIX+'cycle_next/')
     stale.set_string('name', 'tiamos cycle_next')
     parent.set_strv('custom-keybindings', [other, PREFIX+'cycle_next/'])
     clear_owned()
     assert parent.get_strv('custom-keybindings') == [other]
-    print('PASS placement, visibility and observatory signals; v2 subset; unrelated shortcuts preserved; shutdown and stale-binding cleanup')
+    print('PASS placement, visibility and observatory signals; v2 subset; occupied accelerator refused; unrelated shortcuts preserved; shutdown and stale-binding cleanup')
 
 
 if __name__ == '__main__':

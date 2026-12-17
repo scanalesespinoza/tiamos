@@ -43,8 +43,10 @@ class LinuxDesktopTests(unittest.TestCase):
         bridge = DesktopBridge()
         bridge.want_shortcuts = True
         replies = [(json.dumps({'version': 1, 'events': ['cycle_next', 'cycle_previous', 'arbitrary']}),),
-                   (json.dumps({'labels': {'top': 'Ctrl+Alt+Up'}, 'error': None}),),
-                   (json.dumps({'version': 1, 'events': [], 'labels': {'top': 'Ctrl+Alt+Up'}}),)]
+                   (json.dumps({'labels': {'cycle_next': 'Ctrl+Alt+Page_Down', 'cycle_previous': 'Ctrl+Alt+Page_Up'},
+                                'error': None}),),
+                   (json.dumps({'version': 1, 'events': [], 'labels': {'cycle_next': 'Ctrl+Alt+Page_Down',
+                                                                      'cycle_previous': 'Ctrl+Alt+Page_Up'}}),)]
         with patch.object(bridge, 'call', side_effect=replies) as call:
             bridge.refresh(force=True)
             bridge.refresh(force=True)
@@ -98,15 +100,16 @@ class LinuxDesktopTests(unittest.TestCase):
             return (json.dumps({'version': 1, 'labels': {}, 'error': 'occupied'}),)
         with patch.object(bridge, 'call', side_effect=call) as calls, \
              patch('linux_desktop.time.monotonic') as clock:
-            for instant in (0, 3, 6):
+            # A permanent conflict backs off (3, 6, 12 s ...) instead of re-grabbing every 3 s.
+            for instant in (0, 3, 6, 9, 15, 21):
                 clock.return_value = instant
                 bridge.refresh(force=True)
                 self.assertEqual(bridge.labels, {})
                 self.assertEqual(bridge.error, 'occupied')
-            self.assertEqual(sum(c.args[0] == 'Attach' for c in calls.call_args_list), 3)
+            self.assertEqual(sum(c.args[0] == 'Attach' for c in calls.call_args_list), 4)
             bridge.want_shortcuts = False
             calls.reset_mock()
-            clock.return_value = 9
+            clock.return_value = 100
             bridge.refresh(force=True)
             self.assertEqual([c.args[0] for c in calls.call_args_list], ['Snapshot'])
 
@@ -173,6 +176,61 @@ class LinuxDesktopTests(unittest.TestCase):
             clock.return_value = 104
             bridge.refresh(force=True)
             self.assertAlmostEqual(bridge.next_poll, 104.1, msg='A focus change restores fast polling')
+
+    def test_v1_extension_found_on_a_retry_never_keeps_arrow_keys(self):
+        from linux_desktop import LinuxHotkeys
+        fake = DesktopBridge()
+        attempts, methods = [], []
+        def call(method, *args):
+            methods.append(method)
+            if method == 'Attach':
+                attempts.append(method)
+                labels = {} if len(attempts) == 1 else {'top': 'Ctrl+Alt+Up', 'left': 'Ctrl+Alt+Left'}
+                return (json.dumps({'labels': labels, 'error': 'busy' if not labels else None}),)
+            if method == 'Detach':
+                return (None,)
+            return (json.dumps({'version': 1, 'events': [], 'labels': {}}),)
+        legacy = Mock(labels={'cycle_next': 'Ctrl+Alt+Page_Down'})
+        with patch('linux_desktop.bridge', return_value=fake), patch.object(fake, 'call', side_effect=call), \
+             patch('platform_runtime.discovery_enabled', return_value=True), \
+             patch('linux_legacy_shortcuts.clear_owned'), \
+             patch('linux_legacy_shortcuts.LegacyShortcuts', return_value=legacy) as factory, \
+             patch('linux_desktop.time.monotonic') as clock:
+            clock.return_value = 0
+            hotkeys = LinuxHotkeys()
+            self.assertEqual(len(attempts), 1)
+            clock.return_value = 4
+            hotkeys.poll()
+            self.assertIn('Detach', methods, 'The v1 arrow grabs must be released at once')
+            hotkeys.poll()
+            factory.assert_called_once()
+            clock.return_value = 20
+            hotkeys.poll()
+        self.assertEqual(len(attempts), 2, 'No further Attach once named shortcuts took over')
+        self.assertEqual(hotkeys.labels, {'cycle_next': 'Ctrl+Alt+Page_Down'})
+
+    def test_partially_held_shortcuts_stop_retrying_after_two_minutes(self):
+        bridge = DesktopBridge()
+        bridge.want_shortcuts = True
+        partial = {'cycle_next': 'Ctrl+Alt+Page_Down', 'cycle_previous': 'Ctrl+Alt+Page_Up'}
+        actions = ['cycle_next', 'cycle_previous', 'toggle_visibility', 'observatory']
+        def call(method):
+            if method == 'Attach':
+                return (json.dumps({'labels': partial, 'error': 'busy', 'actions': actions}),)
+            return (json.dumps({'version': 1, 'labels': partial, 'events': []}),)
+        with patch.object(bridge, 'call', side_effect=call) as calls, patch('linux_desktop.time.monotonic') as clock:
+            for instant in range(0, 300, 3):
+                clock.return_value = instant
+                bridge.refresh(force=True)
+            attempts = sum(c.args[0] == 'Attach' for c in calls.call_args_list)
+        self.assertLessEqual(attempts, 42, 'Retries stop once the occupied key outlasts the login race')
+        self.assertEqual(bridge.labels, partial, 'Working shortcuts stay registered')
+
+    def test_accelerators_compare_regardless_of_spelling(self):
+        from linux_legacy_shortcuts import normalize
+        self.assertEqual(normalize('<Primary><Alt>F'), normalize('<Control><Alt>f'))
+        self.assertEqual(normalize('<Alt><Ctrl>f'), normalize('<Control><Alt>f'))
+        self.assertNotEqual(normalize('<Control><Alt>Return'), normalize('<Control><Alt>f'))
 
     def test_monitor_selection_preserves_negative_origins(self):
         desktop = SimpleNamespace(refresh=lambda: {'pointer': [-100, 100],

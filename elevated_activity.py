@@ -16,13 +16,13 @@ import uuid
 
 from claude_trace import ClaudeTrace, valid_session
 from session_activity import safe_preview, text_content
+from session_trace import Trace
 
 
 def without_resources(summary):
     # Root sessions' file paths never cross the privilege boundary.
     summary.pop('resources', None)
     return summary
-from session_trace import Trace
 
 
 def unique_match(stream, messages):

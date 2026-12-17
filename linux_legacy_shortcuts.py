@@ -35,6 +35,47 @@ def clear_owned():
     Gio.Settings.sync()
 
 
+KEYBINDING_SCHEMAS = ('org.gnome.desktop.wm.keybindings', 'org.gnome.shell.keybindings',
+                      'org.gnome.mutter.keybindings', 'org.gnome.mutter.wayland.keybindings', SCHEMA)
+
+
+def normalize(accelerator):
+    """Comparable form of a GSettings accelerator such as ``<Primary><Alt>F``."""
+    accelerator = str(accelerator).strip().lower()
+    modifiers = set()
+    while accelerator.startswith('<') and '>' in accelerator:
+        modifier, accelerator = accelerator[1:accelerator.index('>')], accelerator[accelerator.index('>') + 1:]
+        modifiers.add({'ctrl': 'control', 'primary': 'control', 'control_l': 'control', 'alt_l': 'alt',
+                       'mod1': 'alt'}.get(modifier, modifier))
+    return tuple(sorted(modifiers)), accelerator
+
+
+def bound_elsewhere(accelerator, own_paths=()):
+    """Whether another GNOME binding already uses ``accelerator`` (best effort)."""
+    from gi.repository import Gio
+    wanted = normalize(accelerator)
+    source = Gio.SettingsSchemaSource.get_default()
+    for schema_id in KEYBINDING_SCHEMAS:
+        schema = source.lookup(schema_id, True)
+        if schema is None:
+            continue
+        settings = Gio.Settings.new(schema_id)
+        for key in schema.list_keys():
+            value = settings.get_value(key)
+            values = value.unpack() if value.get_type_string() in ('as', 's') else []
+            for binding in ([values] if isinstance(values, str) else values):
+                if binding and normalize(binding) == wanted:
+                    return True
+    if source.lookup(SCHEMA, True) is not None:
+        for path in Gio.Settings.new(SCHEMA).get_strv('custom-keybindings'):
+            if path in own_paths:
+                continue
+            custom = Gio.Settings.new_with_path(SCHEMA + '.custom-keybinding', path)
+            if normalize(custom.get_string('binding')) == wanted:
+                return True
+    return False
+
+
 class LegacyShortcuts:
     def __init__(self, connection, events, actions=None):
         from gi.repository import Gio
@@ -54,8 +95,14 @@ class LegacyShortcuts:
         try:
             parent = Gio.Settings.new(SCHEMA)
             paths = list(parent.get_strv('custom-keybindings'))
+            own = {PREFIX + action + '/' for action in ACTIONS}
+            busy = []
             for action, key in actions.items():
                 path = PREFIX+action+'/'
+                if bound_elsewhere('<Control><Alt>' + key, own):
+                    # GNOME would ignore a duplicate silently; do not advertise it.
+                    busy.append('Ctrl+Alt+' + LABELS.get(key, key))
+                    continue
                 setting = Gio.Settings.new_with_path(SCHEMA+'.custom-keybinding', path)
                 if setting.get_string('name') not in ('', 'tiamos '+action, 'Agentlings '+action):
                     raise RuntimeError('La ruta de atajos de tiamos pertenece a otra configuración.')
@@ -70,6 +117,9 @@ class LegacyShortcuts:
             if not parent.set_strv('custom-keybindings', paths):
                 raise RuntimeError('GNOME no permitió activar los atajos de tiamos.')
             Gio.Settings.sync()
+            if busy:
+                self.error = f"Atajos ocupados en GNOME ({', '.join(busy)}); utiliza el menú de tiamos."
+            
         except Exception:
             self.close()
             raise

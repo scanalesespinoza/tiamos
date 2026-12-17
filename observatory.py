@@ -237,6 +237,7 @@ def area_totals(chats):
 ACCESS_COLORS = {'write': '#d3a0ff', 'read': '#80bfff', 'search': '#80dce8', 'run': '#77e4c8'}
 ACCESS_LABELS = {'write': 'Escritura', 'read': 'Lectura', 'search': 'Búsqueda', 'run': 'Ejecución'}
 OUTSIDE = 'Otras rutas'
+MANY_ROOTS = 'Varias unidades'
 EXTERNAL = 'Web y MCP'
 
 
@@ -252,7 +253,25 @@ def dominant(counts):
 
 
 def _inside(path, folder):
+    path, folder = os.path.normcase(path), os.path.normcase(folder)
     return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def _parts(path, base):
+    """Path components below ``base``; absolute components (drive first) otherwise.
+
+    Windows paths on another drive than ``base`` cannot be made relative, and
+    ``os.path.relpath``/``commonpath`` raise for them: never let that escape.
+    """
+    if base:
+        try:
+            relative = os.path.relpath(path, base)
+        except ValueError:
+            relative = None
+        if relative is not None and relative != os.pardir and not relative.startswith(os.pardir + os.sep):
+            return [part for part in relative.split(os.sep) if part and part != os.curdir]
+    drive, tail = os.path.splitdrive(path)
+    return [drive + os.sep if drive else os.sep] + [part for part in tail.split(os.sep) if part]
 
 
 def build_map(sessions, per_project=14, outside=8, external=6, isdir=None):
@@ -294,7 +313,10 @@ def build_map(sessions, per_project=14, outside=8, external=6, isdir=None):
         owner = max((project for project in projects if _inside(entry['path'], project)), key=len, default=None)
         (owners[owner] if owner else loose).append(entry)
     if len(projects) > 1:
-        root = os.path.commonpath(projects)
+        try:
+            root = os.path.commonpath(projects)
+        except ValueError:
+            root = ''  # Projects on different drives share no root.
     elif projects:
         root = os.path.dirname(projects[0]) or projects[0]
     else:
@@ -328,9 +350,8 @@ def build_map(sessions, per_project=14, outside=8, external=6, isdir=None):
                 for access, value in entry['counts'].items():
                     node['counts'][access] += value
                 continue
-            relative = os.path.relpath(entry['path'], base) if base else entry['path'].lstrip(os.sep)
             cursor = trie
-            for part in relative.split(os.sep):
+            for part in _parts(entry['path'], base):
                 cursor = cursor.setdefault(part, {})
             cursor[''] = entry
 
@@ -354,14 +375,15 @@ def build_map(sessions, per_project=14, outside=8, external=6, isdir=None):
         walk(trie, top, base, depth + 1)
 
     if root or projects:
-        add('root:' + root, short_path(root) if root else NO_PROJECT, 'root', 0, None)
+        add('root:' + root, short_path(root) if root else MANY_ROOTS if len(projects) > 1 else NO_PROJECT, 'root', 0, None)
     for project in projects:
-        label = os.path.relpath(project, root) if root and project != root else os.path.basename(project) or project
+        parts = _parts(project, root) if root and project != root else []
+        label = os.sep.join(parts) if parts and not parts[0].endswith(os.sep) else os.path.basename(project) or project
         add(project, label, 'project', 1, 'root:' + root)
         tree(owners[project], project, project, 1, per_project, lambda full, label, parent: label)
     if loose:
         top = add('outside:', OUTSIDE, 'group', 1 if nodes else 0, 'root:' + root if nodes else None)
-        tree(loose, top['key'], os.sep, top['depth'], outside,
+        tree(loose, top['key'], '', top['depth'], outside,
              lambda full, label, parent: short_path(full) if parent == top['key'] else label, merge_files=True)
     if services:
         top = add('services:', EXTERNAL, 'group', 1 if nodes else 0, 'root:' + root if nodes else None)
@@ -555,6 +577,7 @@ class ObservatoryWindow:
             self.window.withdraw()
             # Sprites are rebuilt on demand; a closed observatory holds none.
             self.sprites.clear()
+            self.animated, self.pulsing = [], []
             self.dirty = True
             self.on_visibility(False)
         return 'break'
@@ -707,7 +730,8 @@ class ObservatoryWindow:
 
     def _scroll(self, step):
         self.scroll = max(0, self.scroll + step * 60)
-        self.dirty = True
+        # Redraw now, so hit boxes always match what is on screen.
+        self.render(0)
         return 'break'
 
     def _hit(self, event):

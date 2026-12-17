@@ -35,6 +35,9 @@ class DesktopBridge:
         self.next_attach = 0
         self.signature = None
         self.changed_at = 0
+        self.legacy_v1 = False
+        self.attach_failures = 0
+        self.partial_since = None
         self.connection = None
 
     def call(self, method, signature=None, args=()):
@@ -73,12 +76,18 @@ class DesktopBridge:
                 # A failed grab can be transient during login or stale-binding
                 # cleanup. Keep ownership, but retry without busy polling or
                 # re-grabbing shortcuts that already work.
-                self.next_attach = now + 3
                 attached = json.loads(self.call('Attach')[0])
+                if 'top' in attached['labels'] and self.legacy_v1 is not None:
+                    # A v1 extension answered a retry: never hold its arrow
+                    # keys. The hotkey owner switches to named shortcuts.
+                    self.call('Detach')
+                    self.legacy_v1, self.want_shortcuts = True, False
+                    attached = dict(attached, labels={})
                 self.labels = attached['labels']
                 self.actions = attached.get('actions')
-                self.attached = True
+                self.attached = bool(self.labels) or not self.legacy_v1
                 data.update(attached)
+                self._schedule_attach(now)
             elif self.attached:
                 self.labels = data.get('labels', {})
             for event in data.get('events', []):
@@ -88,9 +97,30 @@ class DesktopBridge:
         except Exception:
             # A compositor restart invalidates all window IDs and shortcut claims.
             self.data, self.available, self.attached, self.labels = {}, False, False, {}
+            self.attach_failures, self.partial_since = 0, None
             self.error = 'Integración GNOME no disponible; instala y activa la extensión de tiamos.'
             self.next_poll = time.monotonic() + 3
         return self.data
+
+    def _schedule_attach(self, now):
+        """Retry missing shortcuts without re-grabbing working ones forever.
+
+        Every Attach releases and grabs all groups again, and GNOME Shell keeps
+        an entry per grab. With nothing held (a login or cleanup race), retries
+        back off from 3 s to a minute. With some groups held, a key that stays
+        occupied for two minutes is left to the menus.
+        """
+        missing = set(self.actions or PLACEMENT_ACTIONS) - set(self.labels)
+        if not missing:
+            self.attach_failures, self.partial_since = 0, None
+            self.next_attach = float('inf')
+        elif self.labels:
+            self.partial_since = self.partial_since if self.partial_since is not None else now
+            self.next_attach = now + 3 if now - self.partial_since < 120 else float('inf')
+        else:
+            self.partial_since = None
+            self.next_attach = now + min(60, 3 * 2 ** self.attach_failures)
+            self.attach_failures += 1
 
     def close(self):
         if self.attached:
@@ -200,9 +230,12 @@ class LinuxHotkeys:
 
     @property
     def error(self):
-        return self.compatibility_error or self.bridge.error
+        return self.compatibility_error or (self.legacy.error if self.legacy else None) or self.bridge.error
 
     def poll(self):
+        if self.bridge.legacy_v1 is True and not self.legacy:
+            self.bridge.legacy_v1 = None
+            self._start_legacy()
         if self.legacy:
             self.legacy.poll()
         self.bridge.refresh()

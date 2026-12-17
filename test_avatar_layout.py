@@ -72,7 +72,10 @@ class LayoutTests(unittest.TestCase):
         held, labels = register_available(register, released.append)
         self.assertEqual(released, [0x7a10])
         self.assertEqual(len(held), 5)
-        self.assertTrue(all(label.startswith('Ctrl+Alt+Shift+') for label in labels.values()))
+        # Only the placement group falls back; the other groups keep Ctrl+Alt.
+        self.assertEqual({labels[key] for key in ('top', 'right', 'left')},
+                         {'Ctrl+Alt+Shift+Up', 'Ctrl+Alt+Shift+Right', 'Ctrl+Alt+Shift+Left'})
+        self.assertEqual(labels['observatory'], 'Ctrl+Alt+F')
 
     def test_enter_toggle_registers_without_key_repeat_and_releases_collisions(self):
         calls, released = [], []
@@ -80,9 +83,10 @@ class LayoutTests(unittest.TestCase):
             calls.append((ident, modifiers, key))
             return not (modifiers == 0x4003 and key == 0x0D)
         held, labels = register_available(register, released.append)
-        self.assertEqual(released, [0x7a10, 0x7a11, 0x7a12])
+        self.assertEqual(released, [], 'Working groups are kept when another group is occupied')
         self.assertEqual(len(held), 5)
         self.assertEqual(labels['toggle_visibility'], 'Ctrl+Alt+Shift+Enter')
+        self.assertEqual(labels['top'], 'Ctrl+Alt+Up')
         self.assertTrue(all(modifiers & 0x4000 for _, modifiers, _ in calls))
 
     def test_preferred_group_includes_enter_visibility_and_observatory(self):
@@ -90,6 +94,20 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(len(held), 5)
         self.assertEqual(labels['toggle_visibility'], 'Ctrl+Alt+Enter')
         self.assertEqual(labels['observatory'], 'Ctrl+Alt+F')
+
+
+class HotkeyGroupTests(unittest.TestCase):
+    def test_altgr_character_keys_start_with_shift(self):
+        held, labels = register_available(lambda *_: True, lambda _: None, altgr_text=lambda key: key == 0x46)
+        self.assertEqual(labels['observatory'], 'Ctrl+Alt+Shift+F')
+        self.assertEqual(labels['toggle_visibility'], 'Ctrl+Alt+Enter')
+
+    def test_a_group_with_no_free_combination_is_simply_absent(self):
+        def register(ident, modifiers, key):
+            return key != 0x46
+        held, labels = register_available(register, lambda _: None)
+        self.assertNotIn('observatory', labels)
+        self.assertEqual(len(held), 4)
 
 
 class MonitorTests(unittest.TestCase):

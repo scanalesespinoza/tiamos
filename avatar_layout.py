@@ -84,19 +84,53 @@ def menu_after(rectangles, area, anchor='top', size=36, gap=12):
     return left, top
 
 
-def register_available(register, unregister):
-    for modifiers, label in [(0x4003, 'Ctrl+Alt'), (0x4007, 'Ctrl+Alt+Shift')]:
-        held = []
-        for index, (_, key, _) in enumerate(KEYS):
-            ident = 0x7a10 + index
-            if not register(ident, modifiers, key):
+# Independent groups: an occupied key falls back or fails only for its own group.
+GROUPS = (('top', 'right', 'left'), ('toggle_visibility',), ('observatory',))
+
+
+def register_available(register, unregister, altgr_text=lambda key: False):
+    """Register each group with Ctrl+Alt, else Ctrl+Alt+Shift; return ``(held, labels)``.
+
+    Windows reports AltGr as Ctrl+Alt, so Ctrl+Alt+key would swallow a character
+    the keyboard layout types with AltGr+key (``[`` is AltGr+F on Hungarian).
+    Such groups start directly with Ctrl+Alt+Shift.
+    """
+    held, labels = [], {}
+    for group in GROUPS:
+        keys = [(KEYS.index(entry), entry) for entry in KEYS if entry[0] in group]
+        for modifiers, label in [(0x4003, 'Ctrl+Alt'), (0x4007, 'Ctrl+Alt+Shift')]:
+            if modifiers == 0x4003 and any(altgr_text(key) for _, (_, key, _) in keys):
+                continue
+            taken = []
+            for index, (_, key, _) in keys:
+                ident = 0x7a10 + index
+                if not register(ident, modifiers, key):
+                    break
+                taken.append(ident)
+            if len(taken) == len(keys):
+                held.extend(taken)
+                labels.update({anchor: f'{label}+{name}' for _, (anchor, _, name) in keys})
                 break
-            held.append(ident)
-        if len(held) == len(KEYS):
-            return held, {anchor: f'{label}+{name}' for anchor, _, name in KEYS}
-        for ident in held:
-            unregister(ident)
-    return [], {}
+            for ident in taken:
+                unregister(ident)
+    return held, labels
+
+
+def altgr_types_text(key):
+    """Whether AltGr+key types a character in the current Windows keyboard layout."""
+    try:
+        user = C.WinDLL('user32')
+        state = (C.c_ubyte * 256)()
+        for vk in (0x11, 0x12, 0xA2, 0xA5):  # Ctrl, Alt, left Ctrl, right Alt (AltGr)
+            state[vk] = 0x80
+        buffer = C.create_unicode_buffer(8)
+        layout = user.GetKeyboardLayout(0)
+        scan = user.MapVirtualKeyExW(key, 0, layout)
+        # Flag 4: do not change the kernel keyboard state (dead keys stay intact).
+        count = user.ToUnicodeEx(key, scan, state, buffer, len(buffer), 4, layout)
+        return count > 0 and buffer.value[:1].isprintable()
+    except (AttributeError, OSError):
+        return False
 
 
 class GlobalHotkeys:
@@ -130,7 +164,7 @@ class GlobalHotkeys:
         try:
             held, self.labels = register_available(
                 lambda ident, modifiers, key: user.RegisterHotKey(None, ident, modifiers, key),
-                lambda ident: user.UnregisterHotKey(None, ident))
+                lambda ident: user.UnregisterHotKey(None, ident), altgr_types_text)
             if not held:
                 self.error = 'Atajos de tiamos ocupados; utiliza el menú de los avatares.'
             self.ready.set()

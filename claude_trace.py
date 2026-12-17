@@ -59,7 +59,8 @@ def launched_id(kind, result, text):
     if kind == 'shell':
         found = re.search(r'with ID:\s*([\w-]+)', text)
         return result.get('backgroundTaskId') or (found.group(1) if found else None)
-    found = re.search(r'\btask\s+([\w-]+)', text)
+    # A fallback id must look like one ("task b7xwh463x"), never a plain word.
+    found = re.search(r'\btask\s+([A-Za-z0-9_-]*\d[A-Za-z0-9_-]*)', text)
     return result.get('taskId') or (found.group(1) if found else None)
 
 
@@ -251,8 +252,9 @@ class ClaudeTrace:
                 except (ValueError, TypeError):
                     data = {}
             ident = data.get('agentId') if isinstance(data, dict) else None
-            if not ident and re.search(r'Resuming agent', text):
-                short = re.search(r'Resuming agent\s+([\w-]+)', text).group(1)
+            found = re.search(r'Resuming agent\s+([\w-]+)', text) if not ident else None
+            if found:
+                short = found.group(1)
                 ident = next((known for known in self.activity.background.names if known.startswith(short)), short)
             if ident:
                 self.activity.background.resume(ident, stamp)

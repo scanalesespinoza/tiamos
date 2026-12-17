@@ -491,6 +491,7 @@ def serve():
         observatory.dirty = True
 
     from observatory import ObservatoryWindow
+    observatory_failures = [0]
     observatory = ObservatoryWindow(root, widgets, pending=notices.pending, open_session=open_from_observatory,
                                     acknowledge_session=acknowledge_session, on_visibility=observatory_visibility,
                                     hotkeys=lambda: hotkeys.labels, available=lambda: not last_error,
@@ -924,7 +925,14 @@ def serve():
             entry['paint'].visible(True)
         position_group()
         sync_markers()
-        observatory.tick(tick_number)
+        try:
+            observatory.tick(tick_number)
+        except Exception as error:
+            # A drawing bug must never stop the tick that drives every avatar.
+            observatory_failures[0] += 1
+            if observatory_failures[0] == 1:
+                print(f'tiamos observatory: {type(error).__name__}: {error}', file=sys.stderr, flush=True)
+            observatory.hide()
         if not avatars_hidden and not observing and not inbox.visible() and history_picker.window.state() == 'withdrawn' and tick_number % 2 == 0:
             details.reconcile_pointer()
         if tick_number % 10 == 0:

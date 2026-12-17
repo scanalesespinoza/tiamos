@@ -126,6 +126,30 @@ class FreshnessTests(unittest.TestCase):
         self.assertEqual(view._freshness(1, 102), 'Sin conexión con los lectores')
 
 
+class WindowsPathTests(unittest.TestCase):
+    """Windows path semantics on every platform: drives must never crash the map."""
+
+    def test_projects_and_resources_on_different_drives(self):
+        import ntpath
+        import types
+        from unittest.mock import patch
+        import observatory
+        fake_os = types.SimpleNamespace(path=ntpath, sep='\\', curdir='.', pardir='..')
+        sessions = [{'id': 'a', 'cwd': 'C:\\w\\p', 'resources': [
+                        resource('C:\\w\\p\\src\\app.py', 'write', 50),
+                        resource('D:\\data\\f.txt', 'read', 40)]},
+                    {'id': 'b', 'cwd': 'D:\\q', 'resources': [resource('D:\\q\\README.md', 'read', 30)]}]
+        with patch.object(observatory, 'os', fake_os):
+            nodes, _depth, _rows, anchors = observatory.build_map(sessions)
+        index = {node['key']: node for node in nodes}
+        self.assertEqual(index['root:']['label'], observatory.MANY_ROOTS)
+        self.assertIn('C:\\w\\p\\src\\app.py', index)
+        self.assertEqual(index['D:\\data\\f.txt']['parent'], 'outside:', 'Out-of-project paths keep their drive')
+        self.assertEqual(anchors['a']['trail'][0], 'C:\\w\\p\\src\\app.py')
+        self.assertIn('D:\\data\\f.txt', anchors['a']['trail'])
+        self.assertEqual(index['D:\\q\\README.md']['parent'], 'D:\\q')
+
+
 class EventFeedTests(unittest.TestCase):
     def test_baseline_then_transitions_and_new_actions(self):
         feed = EventFeed()
