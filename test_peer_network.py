@@ -147,7 +147,8 @@ class SupervisionTests(unittest.TestCase):
         self.wait(network, lambda n: n.snapshot)
         self.assertEqual(network.status()['state'], 'ok')
         self.assertIn('tiamos (observer)', network.status()['text'])
-        self.assertEqual(network.status(now=network.last_ok + 200)['state'], 'stale')
+        self.assertEqual(network.status(now=network.last_ok + 200)['state'], 'ok', 'Idle heartbeats can be 2 min apart')
+        self.assertEqual(network.status(now=network.last_ok + 400)['state'], 'stale')
 
     def test_reader_survives_malformed_snapshots(self):
         network = self.network('malformed')
@@ -305,3 +306,82 @@ class InstallerTests(unittest.TestCase):
         broken = Path(folder.name) / 'broken.tar'
         broken.write_bytes(b'not a tar')
         self.assertIsNone(installer.bundle_role(broken))
+
+
+class ChangeDrivenPollingTests(unittest.TestCase):
+    def setUp(self):
+        fake = types.ModuleType('context_peer')
+        fake.textsafe = types.SimpleNamespace(neutralize=lambda text, multiline=True: text)
+        fake.client = types.SimpleNamespace(STREAM='CPEER_MSG')
+        self.saved = {name: sys.modules.get(name) for name in ('context_peer', 'context_peer.textsafe', 'context_peer.client')}
+        sys.modules.update({'context_peer': fake, 'context_peer.textsafe': fake.textsafe, 'context_peer.client': fake.client})
+        import context_peer_bridge
+        self.bridge = context_peer_bridge
+
+    def tearDown(self):
+        for name, module in self.saved.items():
+            sys.modules.pop(name, None) if module is None else sys.modules.__setitem__(name, module)
+
+    def test_intervals_back_off_while_idle_with_jitter(self):
+        interval = self.bridge.next_interval
+        self.assertEqual([round(interval(n, rng=lambda: .5)) for n in range(5)], [10, 30, 60, 120, 120])
+        self.assertAlmostEqual(interval(0, rng=lambda: 0), 9.0)
+        self.assertAlmostEqual(interval(3, rng=lambda: 1), 132.0)
+
+    def test_unchanged_sequences_cost_three_requests_and_emit_a_heartbeat(self):
+        calls = []
+        sequences = {'CPEER_MSG': [1, 10], 'KV_CPEER_PRESENCE': [1, 5], 'KV_CPEER_LOG': [1, 2]}
+
+        class JetStream:
+            async def stream_info(self, name, subjects_filter=None):
+                calls.append(('info', name, subjects_filter))
+                state = types.SimpleNamespace(first_seq=sequences[name][0], last_seq=sequences[name][1],
+                                              subjects={'cpeer.msg.ai-sdlc.ai-sdlc-7.codex': sequences['CPEER_MSG'][1]})
+                return types.SimpleNamespace(state=state)
+
+        class Peer:
+            js = JetStream()
+
+            async def presence_list(self):
+                calls.append(('presence',))
+                return []
+
+            async def thread(self, project, thread):
+                calls.append(('thread', thread))
+                return [{'id': 'm1', 'ts': '2026-12-18T10:00:00Z', '_seq': 1, 'from': 'codex', 'to': 'claude',
+                         'project': project, 'thread': thread, 'type': 'note', 'body': 'hola', 'refs': []}]
+
+            async def handoff_latest(self, project):
+                calls.append(('handoff', project))
+                raise LookupError
+
+            async def decision_list(self, project):
+                calls.append(('decisions', project))
+                return []
+
+            def rejected_summary(self):
+                return None
+
+        reader = self.bridge.Reader(Peer(), types.SimpleNamespace(agent='tiamos', role='observer', trusted_keys='/x'))
+        first = asyncio.run(reader.cycle())
+        self.assertEqual(first['status'], 'ok')
+        self.assertNotIn('unchanged', first)
+        calls.clear()
+        second = asyncio.run(reader.cycle())
+        self.assertTrue(second['unchanged'])
+        self.assertEqual(calls, [('info', name, None) for name in self.bridge.SOURCES], 'Only the three sequence reads')
+        calls.clear()
+        sequences['KV_CPEER_PRESENCE'][1] = 6
+        third = asyncio.run(reader.cycle())
+        self.assertEqual([c[0] for c in calls].count('presence'), 1)
+        self.assertNotIn('thread', [c[0] for c in calls], 'Unchanged messages are not re-read')
+        self.assertNotIn('handoff', [c[0] for c in calls], 'An unchanged log is not re-read')
+        self.assertEqual(third['messages'][0]['thread'], 'ai-sdlc-7', 'The cached messages stay in the snapshot')
+
+
+class HeartbeatTests(unittest.TestCase):
+    def test_heartbeat_refreshes_age_without_replacing_the_snapshot(self):
+        self.assertEqual(validate({'v': 1, 'status': 'ok', 'unchanged': True, 'ts': 1}, NOW)['status'], 'heartbeat')
+        network = PeerNetwork(config='/nonexistent', python=sys.executable)
+        network.snapshot, network.last_ok = validate(snapshot(), NOW - 400), NOW - 400
+        self.assertEqual(peer_network.STALE_AFTER, 300)

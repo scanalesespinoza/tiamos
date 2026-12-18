@@ -46,6 +46,9 @@ def running():
 
 from session_trace import Trace
 
+CLIENT_SCAN_SECONDS = 10
+STATUS_HEARTBEAT_SECONDS = 5
+
 
 class Reader:
     def __init__(self, codex=CODEX, cli_only=False, registration_loader=registrations, discover=False, included_loader=None):
@@ -60,6 +63,7 @@ class Reader:
             from elevated_sessions import ElevatedSessions
             self.elevated = ElevatedSessions()
         self.included_loader = included_loader or (lambda: {})
+        self.clients, self.clients_at = None, 0.0
         if discover:
             from terminal_discovery import TerminalDiscovery
             from claude_sessions import ClaudeSessions
@@ -108,7 +112,10 @@ class Reader:
                         AND attached_thread_parent_id IS NULL AND id IN ({placeholders})''', missing).fetchall())
         if self.discovery:
             from terminal_discovery import native_clients
-            clients = native_clients()
+            # Process discovery at most every 10 s; transcripts are still read every cycle.
+            if self.clients is None or time.monotonic() - self.clients_at >= CLIENT_SCAN_SECONDS:
+                self.clients, self.clients_at = native_clients(), time.monotonic()
+            clients = self.clients
             metadata = [{'id': row[0], 'cwd': row[4], 'name': row[5], 'title': row[6], 'recent': row[7] >= midnight} for row in rows]
             metadata.extend(self.claude.metadata(clients, now, included))
             terminals.update(self.discovery.update(metadata, clients=clients))
@@ -718,6 +725,7 @@ def serve():
             surface.bind('<Leave>', lambda event: details.leave())
 
     tick_number = 0
+    last_status = [None, 0.0]
 
     def tick():
         nonlocal last_error, tick_number, selected, pending, bind_request, focus_error, event_times, group_order
@@ -948,7 +956,7 @@ def serve():
             inbox.refresh()
             group_menu.refresh_indicator()
         if tick_number % 10 == 0:
-            atomic_json(STATE / 'status.json', {
+            status = {
                 'running': True, 'heartbeat': time.time(), 'pid': os.getpid(),
                 'capabilities': capabilities(native, hotkeys),
                 'elevated_observer': reader.elevated.status if reader.elevated else None,
@@ -988,7 +996,12 @@ def serve():
                     'pending_result': notices.pending(ident)} for ident, v in widgets.items()},
                 'activity': {ident: {key: (v.get('chat', {}).get('activity') or {}).get(key)
                     for key in ('phase', 'started_at', 'finished_at', 'updated_at', 'action_count', 'verification')} for ident, v in widgets.items()},
-            })
+            }
+            # Disk writes only when the status changed, or every few seconds as a heartbeat.
+            comparable = {key: value for key, value in status.items() if key != 'heartbeat'}
+            if comparable != last_status[0] or time.time() - last_status[1] >= STATUS_HEARTBEAT_SECONDS:
+                atomic_json(STATE / 'status.json', status)
+                last_status[0], last_status[1] = comparable, status['heartbeat']
         tick_number += 1
         root.after(100, tick)
 
