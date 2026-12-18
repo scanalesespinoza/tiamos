@@ -489,3 +489,117 @@ class PresenceExpiryTests(unittest.TestCase):
         later = NOW + peer_network.PRESENCE_TTL
         self.assertEqual({a['agent']: a['state'] for a in agents_view(clean, later)}['codex'], 'offline',
                          'Same cached snapshot, later clock: the entry has expired')
+
+
+class ChangeDrivenAuditTests(unittest.TestCase):
+    def setUp(self):
+        fake = types.ModuleType('context_peer')
+        fake.textsafe = types.SimpleNamespace(neutralize=lambda text, multiline=True: text)
+        fake.client = types.SimpleNamespace(STREAM='CPEER_MSG')
+        self.saved = {name: sys.modules.get(name) for name in ('context_peer', 'context_peer.textsafe', 'context_peer.client')}
+        sys.modules.update({'context_peer': fake, 'context_peer.textsafe': fake.textsafe, 'context_peer.client': fake.client})
+        import context_peer_bridge
+        self.bridge = context_peer_bridge
+
+    def tearDown(self):
+        for name, module in self.saved.items():
+            sys.modules.pop(name, None) if module is None else sys.modules.__setitem__(name, module)
+
+    def hub(self, threads=100, fail_info=(), decision_failures=0):
+        state = {'seq': {'CPEER_MSG': [1, 500, 500], 'KV_CPEER_PRESENCE': [1, 5, 5], 'KV_CPEER_LOG': [1, 2, 2]},
+                 'thread_reads': 0, 'decision_failures': decision_failures, 'decision_calls': 0}
+        subjects = {f'cpeer.msg.p.t{i}.codex': 1 for i in range(threads)}
+
+        class JetStream:
+            async def stream_info(self, name, subjects_filter=None):
+                if name in fail_info:
+                    raise PermissionError(name)
+                first, last, count = state['seq'][name]
+                return types.SimpleNamespace(state=types.SimpleNamespace(first_seq=first, last_seq=last, messages=count,
+                                                                         subjects=subjects))
+
+        class Peer:
+            js = JetStream()
+
+            async def presence_list(self):
+                return []
+
+            async def thread(self, project, thread):
+                state['thread_reads'] += 1
+                return [{'id': thread, 'ts': '2026-12-18T10:00:00Z', '_seq': 1, 'from': 'codex', 'to': 'claude',
+                         'project': project, 'thread': thread, 'type': 'note', 'body': 'x', 'refs': []}]
+
+            async def handoff_latest(self, project):
+                raise type('NotFoundError', (Exception,), {})()
+
+            async def decision_list(self, project):
+                state['decision_calls'] += 1
+                if state['decision_failures'] > 0:
+                    state['decision_failures'] -= 1
+                    raise TimeoutError
+                return [{'key': 'k', 'text': 'decidido'}]
+
+            def rejected_summary(self):
+                return None
+
+        reader = self.bridge.Reader(Peer(), types.SimpleNamespace(agent='tiamos', role='observer', trusted_keys='/x'))
+        return reader, state
+
+    def test_threads_beyond_the_cap_load_while_the_hub_is_idle(self):
+        reader, state = self.hub(threads=100)
+        sizes = []
+        for _ in range(5):
+            record = asyncio.run(reader.cycle())
+            sizes.append('heartbeat' if record.get('unchanged') else len(record['messages']))
+        self.assertEqual(sizes, [40, 80, 100, 'heartbeat', 'heartbeat'])
+        state['seq']['KV_CPEER_PRESENCE'][1] += 1
+        record = asyncio.run(reader.cycle())
+        self.assertEqual((record['threads'], len(record['messages'])), (100, 100), 'A presence change keeps all threads')
+
+    def test_failed_decision_reads_are_retried_without_a_log_change(self):
+        reader, state = self.hub(threads=1, decision_failures=1)
+        first = asyncio.run(reader.cycle())
+        self.assertEqual(first['decisions'], {'p': []})
+        second = asyncio.run(reader.cycle())
+        self.assertNotIn('unchanged', second, 'A failed read keeps the cycle active')
+        self.assertEqual(second['decisions']['p'][0]['text'], 'decidido')
+        self.assertTrue(asyncio.run(reader.cycle()).get('unchanged'))
+
+    def test_middle_deletions_and_unavailable_sources(self):
+        reader, state = self.hub(threads=1, fail_info=('KV_CPEER_LOG',))
+        asyncio.run(reader.cycle())
+        self.assertTrue(asyncio.run(reader.cycle()).get('unchanged'), 'A missing source is not a change every cycle')
+        state['seq']['CPEER_MSG'][2] -= 1  # same first/last sequence, one message deleted in the middle
+        self.assertNotIn('unchanged', asyncio.run(reader.cycle()))
+
+
+HEARTBEAT_BRIDGE = '''
+import json, time
+print(json.dumps({"v": 1, "status": "ok", "identity": "tiamos", "role": "observer", "agents": ["claude"],
+                  "presence": [], "messages": [], "handoffs": {}, "decisions": {}, "threads": 0}), flush=True)
+time.sleep(0.4)
+print(json.dumps({"v": 1, "status": "ok", "unchanged": True, "ts": 1}), flush=True)
+time.sleep(30)
+'''
+
+
+class HeartbeatReaderTests(unittest.TestCase):
+    def test_heartbeat_line_refreshes_age_and_keeps_the_snapshot(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        config = Path(folder.name) / 'config.toml'
+        config.write_text('role = "observer"\n')
+        bridge = Path(folder.name) / 'bridge.py'
+        bridge.write_text(HEARTBEAT_BRIDGE)
+        network = PeerNetwork(config=config, python=sys.executable, bridge=bridge)
+        self.addCleanup(network.close)
+        network.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not network.snapshot:
+            time.sleep(.02)
+        first, first_ok, version = network.snapshot, network.last_ok, network.version
+        while time.monotonic() < deadline and network.last_ok == first_ok:
+            time.sleep(.02)
+        self.assertIs(network.snapshot, first, 'A heartbeat never replaces the snapshot')
+        self.assertGreater(network.last_ok, first_ok)
+        self.assertEqual(network.version, version, 'Nothing new to redraw')

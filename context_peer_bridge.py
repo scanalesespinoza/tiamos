@@ -97,6 +97,9 @@ class Reader:
         self.threads = {}
         self.verified = set()  # threads that produced at least one verified message
         self.sequences = {}
+        self.totals = {}           # message count per thread from the last thread_counts()
+        self.pending = False       # threads or log entries still to read: keep cycling actively
+        self.log_failed = set()    # projects whose handoff/decision read failed: retried next cycle
         self.presence = []
         self.handoffs, self.decisions = {}, {}
         self.snapshot_cache = None
@@ -120,16 +123,20 @@ class Reader:
         for name in SOURCES:
             try:
                 state = (await self.peer.js.stream_info(name)).state
-                result[name] = (int(state.first_seq or 0), int(state.last_seq or 0))
-            except Exception:  # noqa: BLE001 - an unreadable source counts as changed
-                result[name] = None
+                # The message count also catches deletions from the middle of a stream.
+                result[name] = (int(state.first_seq or 0), int(state.last_seq or 0),
+                                int(getattr(state, 'messages', 0) or 0))
+            except Exception:  # noqa: BLE001 - a stable sentinel: a missing source is not a change each cycle
+                result[name] = 'unavailable'
         return result
 
     async def cycle(self):
         """A full snapshot when any source moved, otherwise a heartbeat."""
         sequences = await self.stream_sequences()
-        changed = {name for name in SOURCES if sequences.get(name) is None
-                   or sequences.get(name) != self.sequences.get(name)}
+        changed = {name for name in SOURCES if sequences.get(name) != self.sequences.get(name)}
+        if self.pending:
+            # Work left by the per-cycle cap or a failed read continues without a hub change.
+            changed |= {'CPEER_MSG', 'KV_CPEER_LOG'}
         if self.snapshot_cache is not None and not changed:
             return {'v': 1, 'status': 'ok', 'unchanged': True, 'ts': time.time()}
         snapshot = await self.snapshot(changed if self.snapshot_cache is not None else set(SOURCES))
@@ -143,7 +150,9 @@ class Reader:
         if 'KV_CPEER_PRESENCE' in changed or not self.presence:
             self.presence = [presence_record(entry) for entry in await peer.presence_list()]
         presence = self.presence
-        counts = await self.thread_counts() if 'CPEER_MSG' in changed or not self.counts else self.counts
+        if 'CPEER_MSG' in changed or not self.totals:
+            self.totals = await self.thread_counts()
+        counts = self.totals
         rereads = 0
         for key, count in counts.items():
             # Re-read only threads that changed; thread() verifies every message.
@@ -162,28 +171,40 @@ class Reader:
                 self.verified.discard(key)
         self.threads = {key: value for key, value in self.threads.items() if key in counts}
         self.counts = {key: value for key, value in self.counts.items() if key in counts}
+        threads_pending = any(self.counts.get(key) != count for key, count in counts.items())
         messages = sorted((m for thread in self.threads.values() for m in thread),
                           key=lambda m: (m['ts'], m['seq']))[-MAX_MESSAGES:]
         # Only projects seen in verified data: junk subjects cannot steer these reads.
         projects = sorted({m['project'] for m in messages if m['project']} |
                           {p['project'] for p in presence if p['project']})
+        wanted = projects[:32]
         known = set(self.handoffs) | set(self.decisions)
-        if 'KV_CPEER_LOG' not in changed and set(projects[:32]) <= known:
+        if 'KV_CPEER_LOG' not in changed and set(wanted) <= known and not self.log_failed:
+            # Projects that left the view drop their handoffs and decisions.
+            self.handoffs = {p: v for p, v in self.handoffs.items() if p in wanted}
+            self.decisions = {p: v for p, v in self.decisions.items() if p in wanted}
+            self.pending = threads_pending
             return self._snapshot(presence, messages, counts, self.handoffs, self.decisions)
-        handoffs, decisions = {}, {}
-        for project in projects[:32]:
+        handoffs, decisions, failed = {}, {}, set()
+        for project in wanted:
             try:
                 key, _text = await peer.handoff_latest(project)
                 handoffs[project] = {'key': clean(key, 200, False)}
-            except Exception:  # noqa: BLE001 - no handoff yet, or one we cannot verify
-                pass
+            except Exception as error:  # noqa: BLE001
+                # context-peer raises NotFoundError (a CpeerError) when a project has no handoff yet.
+                if type(error).__name__ not in ('NotFoundError', 'LookupError'):
+                    failed.add(project)  # not verifiable now: keep the last value, retry next cycle
+                    if project in self.handoffs:
+                        handoffs[project] = self.handoffs[project]
             try:
                 decisions[project] = [{k: clean(v, 400 if k == 'text' else 120, k == 'text')
                                        for k, v in item.items() if isinstance(v, str)}
                                       for item in (await peer.decision_list(project))[-20:]]
             except Exception:  # noqa: BLE001
-                decisions[project] = []
-        self.handoffs, self.decisions = handoffs, decisions
+                failed.add(project)
+                decisions[project] = self.decisions.get(project, [])
+        self.handoffs, self.decisions, self.log_failed = handoffs, decisions, failed
+        self.pending = threads_pending or bool(failed)
         return self._snapshot(presence, messages, counts, handoffs, decisions)
 
     def _snapshot(self, presence, messages, counts, handoffs, decisions):
@@ -218,7 +239,7 @@ async def run():
                 while os.getppid() == parent:
                     record = await reader.cycle()
                     emit(record)
-                    idle = idle + 1 if record.get('unchanged') else 0
+                    idle = 0 if reader.pending or not record.get('unchanged') else idle + 1
                     await asyncio.sleep(next_interval(idle))
         except Exception as error:  # noqa: BLE001 - report the class, never secrets
             emit({'v': 1, 'status': 'error', 'ts': time.time(), 'error': type(error).__name__,

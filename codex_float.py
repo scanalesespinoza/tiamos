@@ -47,7 +47,7 @@ def running():
 from session_trace import Trace
 
 CLIENT_SCAN_SECONDS = 10
-STATUS_HEARTBEAT_SECONDS = 5
+STATUS_HEARTBEAT_SECONDS = 3  # well inside running()'s 8 s window, even under load
 
 
 class Reader:
@@ -445,6 +445,7 @@ def serve():
                 launch_claude(entry['chat'])
             else:
                 launch(ident)
+            reader.clients = None  # our own launch: rescan processes now, not in up to 10 s
             pending = (ident, time.monotonic() + 20)
             focus_error = None
         except (OSError, RuntimeError, ValueError) as error:
