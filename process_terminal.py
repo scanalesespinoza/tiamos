@@ -49,15 +49,29 @@ def processes_named(names, proc='/proc'):
 
 
 def suspended(process, psutil):
-    """A job stopped in its shell (Ctrl+Z) or a zombie: not a working agent session.
+    """A job stopped in its shell (Ctrl+Z) or a zombie.
 
-    Claude Code reports a suspended client and the client started next in the
-    same terminal as the same session, so listing both shows a duplicate.
+    ptrace stops (debuggers, strace) are 'tracing-stop' on Linux and are not
+    suspended. An unknown status is not suspended: never hide a live session.
     """
     try:
         return process.status() in (psutil.STATUS_STOPPED, psutil.STATUS_ZOMBIE)
     except (psutil.Error, OSError):
-        return False  # unknown: keep the session rather than hide a live one
+        return False
+
+
+def without_suspended_duplicates(entries, psutil):
+    """Values of ``(process, key, value)`` entries, minus suspended duplicates.
+
+    Claude Code reports a client stopped with Ctrl+Z and the client started
+    next in the same terminal as the same session, which would show twice. A
+    suspended process is dropped only when a live one shares its key (provider
+    and terminal); a lone suspended session stays visible.
+    """
+    entries = list(entries)
+    stopped = [suspended(process, psutil) for process, _key, _value in entries]
+    live = {key for (process, key, _value), off in zip(entries, stopped) if not off}
+    return [value for (process, key, value), off in zip(entries, stopped) if not (off and key in live)]
 
 
 def candidate_processes(names, psutil):

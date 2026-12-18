@@ -35,15 +35,17 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual(set(data['sessions'][0]),
             {'pid', 'created_at', 'provider', 'terminal_pid', 'terminal_created_at', 'shell_pid'})
 
-    def test_a_job_suspended_in_its_shell_is_not_a_session(self):
+    def test_a_suspended_duplicate_is_hidden_but_a_lone_suspended_session_stays(self):
         # Claude Code reports a client stopped with Ctrl+Z and the client started next in the
-        # same tab as the same session: only the live one is an agent.
+        # same tab as the same session: only the live one is shown there.
         terminal = process(10, uid=1000, name='kitty')
         live = process(30, name='claude', parents=[terminal])
         stopped = process(31, name='claude', parents=[terminal], status='stopped')
         zombie = process(32, name='claude', parents=[terminal], status='zombie')
-        data = collect(1000, [stopped, live, zombie], now=100)
-        self.assertEqual([row['pid'] for row in data['sessions']], [30])
+        other_codex = process(33, name='codex', parents=[terminal], status='stopped')
+        lone = process(34, name='claude', tty='/dev/pts/7', parents=[terminal], status='stopped')
+        data = collect(1000, [stopped, live, zombie, other_codex, lone], now=100)
+        self.assertEqual(sorted(row['pid'] for row in data['sessions']), [30, 33, 34])
 
     def test_shell_identity_comes_from_direct_terminal_child(self):
         terminal = process(10, uid=1000, name='kitty')

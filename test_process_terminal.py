@@ -107,9 +107,20 @@ class SuspendedTests(unittest.TestCase):
         self.assertTrue(suspended(state(psutil.STATUS_STOPPED), psutil))
         self.assertTrue(suspended(state(psutil.STATUS_ZOMBIE), psutil))
         self.assertFalse(suspended(state(psutil.STATUS_SLEEPING), psutil))
+        self.assertFalse(suspended(state(psutil.STATUS_TRACING_STOP), psutil), 'A debugger stop is not Ctrl+Z')
         def gone():
             raise psutil.NoSuchProcess(1)
         self.assertFalse(suspended(SimpleNamespace(status=gone), psutil))
+        def denied():
+            raise psutil.AccessDenied(1)
+        self.assertFalse(suspended(SimpleNamespace(status=denied), psutil))
+
+    def test_only_duplicates_are_dropped(self):
+        from process_terminal import without_suspended_duplicates
+        state = lambda value: SimpleNamespace(status=lambda: value)
+        entries = [(state('stopped'), 'tab1', 'old'), (state('sleeping'), 'tab1', 'new'),
+                   (state('stopped'), 'tab2', 'lone'), (state('running'), 'tab3', 'a'), (state('running'), 'tab3', 'b')]
+        self.assertEqual(without_suspended_duplicates(entries, psutil), ['new', 'lone', 'a', 'b'])
 
     @unittest.skipUnless(os.name == 'posix', 'job control is POSIX')
     def test_a_real_stopped_process(self):
@@ -127,3 +138,18 @@ class SuspendedTests(unittest.TestCase):
             time.sleep(.02)
         self.assertTrue(suspended(process, psutil))
         os.kill(child.pid, signal.SIGCONT)
+
+
+@unittest.skipUnless(os.name == 'posix', 'POSIX discovery')
+class PortableSuspendedTests(unittest.TestCase):
+    def test_user_discovery_hides_only_a_suspended_duplicate(self):
+        from portable_discovery import native_clients
+        def client(pid, tty, status):
+            return SimpleNamespace(pid=pid, name=lambda: 'claude', status=lambda: status,
+                                   uids=lambda: SimpleNamespace(real=1000), tty=tty, parents=lambda: [],
+                                   create_time=lambda: pid, cwd=lambda: '/work', open_files=lambda: [])
+        clients = [client(1, 'pts/1', 'stopped'), client(2, 'pts/1', 'sleeping'), client(3, 'pts/2', 'stopped')]
+        with patch('portable_discovery.os.getuid', return_value=1000), \
+             patch('portable_discovery.candidate_processes', return_value=clients), \
+             patch('portable_discovery.controlling_terminal', side_effect=lambda p: p.tty):
+            self.assertEqual(sorted(row['pid'] for row in native_clients()), [2, 3])
