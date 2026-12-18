@@ -647,3 +647,84 @@ class FactoryTests(unittest.TestCase):
                                  ('ai-sdlc-2', 'claim', False)], 'Approval first, then blocked, then newest')
         self.assertTrue(tasks['claude'][0]['stale'], 'Older than 24 h is not active')
         self.assertNotIn('ai-sdlc-1', [t['thread'] for t in tasks['codex']])
+
+
+class FactoryAuditTests(unittest.TestCase):
+    def decision(self, slug, text, stamp='20261218T150000000Z', ts=None, author='claude'):
+        return {'key': f'coord.decision.{stamp}.{slug}.{author}', 'author': author, 'text': text,
+                'ts': ts or iso(600)}
+
+    def test_newest_follows_stream_order_and_ignores_future_dates(self):
+        from peer_network import factory_view
+        items = [self.decision('factory-wip', 'Limits, stage 3.', '20991231T000000000Z', ts=iso(-86400 * 365)),
+                 self.decision('factory-wip', 'Limits (administrator: codex), stage 1.', '20261218T100000000Z'),
+                 self.decision('factory-wip', 'Limits, stage 2.', '20260101T000000000Z')]  # newest in stream order
+        view = factory_view(validate(snapshot(decisions={'coord': items}), NOW), NOW)
+        self.assertEqual(view['current_stage'], 2, 'The last entry in stream order wins, not the key text')
+        future_only = factory_view(validate(snapshot(decisions={'coord': items[:1]}), NOW), NOW)
+        self.assertIsNone(future_only['wip'], 'A future-dated decision is ignored')
+
+    def test_bridge_keeps_the_newest_per_slug_so_a_plan_stays(self):
+        fake = types.ModuleType('context_peer')
+        fake.textsafe = types.SimpleNamespace(neutralize=lambda text, multiline=True: text)
+        fake.client = types.SimpleNamespace(STREAM='CPEER_MSG')
+        saved = {name: sys.modules.get(name) for name in ('context_peer', 'context_peer.textsafe', 'context_peer.client')}
+        sys.modules.update({'context_peer': fake, 'context_peer.textsafe': fake.textsafe, 'context_peer.client': fake.client})
+        try:
+            import context_peer_bridge
+            items = [self.decision('factory-master-plan', '- Stage 1, now: a')] + \
+                [self.decision('factory-wip', f'stage {i}', f'20261218T15{i:02d}00000Z') for i in range(25)]
+            kept = context_peer_bridge.newest_per_slug(items)
+            self.assertEqual([k['key'].split('.')[-2] for k in kept], ['factory-master-plan', 'factory-wip'])
+            self.assertEqual(kept[-1]['text'], 'stage 24')
+            big = {'p': [{'key': 'k', 'text': 'x' * 150_000}, {'key': 'k2', 'text': 'y' * 150_000}]}
+            context_peer_bridge.budget_decisions(big)
+            self.assertLessEqual(sum(len(i['text']) for i in big['p']), context_peer_bridge.MAX_DECISION_TOTAL + 1)
+        finally:
+            for name, module in saved.items():
+                sys.modules.pop(name, None) if module is None else sys.modules.__setitem__(name, module)
+
+    def test_review_result_answers_the_authors_request_and_old_approvals_stay(self):
+        from peer_network import agent_tasks
+        items = [message('review-request', 'codex', 'claude', thread='ai-sdlc-5', ago=500),
+                 message('review-result', 'claude', 'codex', thread='ai-sdlc-5', ago=100),
+                 message('blocked', 'codex', 'human', thread='ai-sdlc-6', ago=3 * 86400)]
+        tasks = agent_tasks(validate(snapshot(messages=items), NOW)['messages'], NOW)['codex']
+        self.assertEqual([t['thread'] for t in tasks], ['ai-sdlc-6'], 'The reviewed request is closed')
+        self.assertFalse(tasks[0]['stale'], 'A blocker waiting on the human stays active after 24 h')
+
+    def test_administrator_patterns_skip_none_and_former(self):
+        from peer_network import factory_view
+        for text_value in ('Limits (administrator: none), stage 1.', 'Note: former administrator: codex. stage 1'):
+            view = factory_view(validate(snapshot(decisions={'coord': [self.decision('factory-wip', text_value)]}), NOW), NOW)
+            self.assertIsNone(view['administrator'], text_value)
+
+
+OVERSIZED_BRIDGE = '''
+import json, sys, time
+print(json.dumps({"v": 1, "status": "ok", "identity": "tiamos", "role": "observer", "agents": [], "presence": [],
+                  "messages": [], "handoffs": {}, "decisions": {}, "threads": 0}), flush=True)
+sys.stdout.write(json.dumps({"v": 1, "status": "ok", "decisions": {"p": [{"key": "k", "text": "x" * 5000000}]}}) + "\\n")
+sys.stdout.flush()
+print(json.dumps({"v": 1, "status": "ok", "unchanged": True, "ts": 1}), flush=True)
+time.sleep(30)
+'''
+
+
+class OversizedSnapshotTests(unittest.TestCase):
+    def test_an_oversized_snapshot_is_reported_and_heartbeats_do_not_hide_it(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        config = Path(folder.name) / 'config.toml'
+        config.write_text('role = "observer"\n')
+        bridge = Path(folder.name) / 'bridge.py'
+        bridge.write_text(OVERSIZED_BRIDGE)
+        network = PeerNetwork(config=config, python=sys.executable, bridge=bridge)
+        self.addCleanup(network.close)
+        network.start()
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and not network.oversized:
+            time.sleep(.05)
+        time.sleep(.5)  # let the following heartbeat arrive
+        self.assertTrue(network.oversized)
+        self.assertEqual(network.status()['state'], 'stale', 'A frozen snapshot is never shown as fresh')

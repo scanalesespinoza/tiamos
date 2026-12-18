@@ -1764,7 +1764,8 @@ class ObservatoryWindow:
     # Factory supervision (read-only) ----------------------------------------
     def _wrap(self, canvas, x, y, width, text_value, size=8, fill=None, max_lines=6):
         """Plain wrapped text with a line limit; returns the next y."""
-        words, lines, line = str(text_value).split(), [], ''
+        # A single word wider than the line (a long URL) is fitted, never drawn past the edge.
+        words, lines, line = [fit(word, width, size) or '…' for word in str(text_value).split()], [], ''
         for word in words:
             candidate = (line + ' ' + word).strip()
             if font(size).measure(candidate) > width and line:
@@ -1816,7 +1817,11 @@ class ObservatoryWindow:
         # Plan stages and the active WIP stage.
         canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='PLAN Y ETAPA DE WIP')
         y += 22
-        stages = view['stages']
+        stages = view['stages'][:8]
+        extra_stages = len(view['stages']) - len(stages)
+        if extra_stages:
+            canvas.create_text(width - 14, y - 22, anchor='e', fill=MUTED, font=(FONT, 8),
+                               text=f'+{extra_stages} etapas más en el plan')
         if stages:
             step = (width - 28) / len(stages)
             for index, stage in enumerate(stages):
@@ -1846,24 +1851,27 @@ class ObservatoryWindow:
         # Tasks per agent.
         canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='TAREAS POR AGENTE')
         canvas.create_text(width - 14, y, anchor='e', fill=MUTED, font=(FONT, 8),
-                           text='Último claim / handoff / revisión / bloqueo por hilo; según mensajes verificados')
+                           text='Último claim / handoff / revisión / bloqueo por hilo; últimos 400 mensajes verificados')
         y += 20
         tasks = view['tasks']
-        agents = sorted(tasks, key=lambda a: (-sum(t['needs_approval'] for t in tasks[a]), a))
+        agents = sorted(tasks, key=lambda a: (-sum(t['needs_approval'] and not t['stale'] for t in tasks[a]), a))
         columns = max(1, min(len(agents), max(1, (width - 28) // 300)))
         column_w = (width - 28 - (columns - 1) * 12) / columns
         badge_colors = {'claim': '#77e4c8', 'review-request': '#80bfff', 'handoff-ready': '#ffc275', 'blocked': '#ff6b6b'}
-        column_bottom = y
+        column_bottom = row_top = y
+        row_bottom = y
         for index, agent in enumerate(agents):
+            if index and index % columns == 0:
+                row_top = row_bottom + 12  # a new row starts below the tallest column of the previous one
             x = 14 + (index % columns) * (column_w + 12)
             items = tasks[agent]
             active = [t for t in items if not t['stale']]
             blocked = sum(t['blocked'] for t in active)
             approval = sum(t['needs_approval'] for t in active)
-            cy = y if index < columns else column_bottom + 12
+            cy = row_top
             canvas.create_text(x, cy, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text=agent)
             summary = f'{len(active)} activas' + (f' · {blocked} bloqueadas' if blocked else '') + \
-                      (f' · {approval} esperan aprobación' if approval else '')
+                      (f" · {approval} {'posible aprobación' if approval == 1 else 'posibles aprobaciones'}" if approval else '')
             canvas.create_text(x + font(10, 'bold').measure(agent) + 10, cy, anchor='w',
                                fill='#ff8a5c' if approval else MUTED, font=(FONT, 8), text=fit(summary, column_w - 80, 8))
             ry = cy + 20
@@ -1878,7 +1886,8 @@ class ObservatoryWindow:
                 round_rect(canvas, x, ry - 7, x + badge_w, ry + 7, 6, fill=badge_colors.get(badge, MUTED), outline='')
                 canvas.create_text(x + 5, ry, anchor='w', fill='#111722', font=(FONT, 7, 'bold'), text=badge)
                 age = peer_network.ago(now - task['at']) if task['at'] else ''
-                label = f"{task['thread']} · {age}" + (' · tu aprobación' if task['needs_approval'] else '')
+                # A keyword or addressee match: a highlight, not a certainty.
+                label = f"{task['thread']} · {age}" + (' · ¿tu aprobación?' if task['needs_approval'] else '')
                 canvas.create_text(x + badge_w + 6, ry, anchor='w', fill='#ff8a5c' if task['needs_approval'] else TEXT,
                                    font=(FONT, 8), text=fit(label, column_w - badge_w - 10, 8))
                 self.hits.append((x - 4, ry - 9 + self.scroll, x + column_w, ry + 9 + self.scroll, ('peer',) + key))
@@ -1890,7 +1899,8 @@ class ObservatoryWindow:
             if stale:
                 canvas.create_text(x, ry, anchor='w', fill=MUTED, font=(FONT, 8), text=f'{stale} sin actividad > 24 h')
                 ry += 18
-            column_bottom = max(column_bottom, ry)
+            row_bottom = max(row_bottom, ry)
+            column_bottom = row_bottom
         if not agents:
             canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text='Ninguna tarea abierta.')
             column_bottom = y + 20

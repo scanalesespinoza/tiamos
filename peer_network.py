@@ -121,7 +121,7 @@ def validate(raw, now=None):
         if token(project) and isinstance(entries, list):
             decisions[token(project)] = [{k: text(v, 8000 if k == 'text' else 120, k == 'text')
                                           for k, v in entry.items() if isinstance(v, str) and token(k)}
-                                         for entry in entries[-20:] if isinstance(entry, dict)]
+                                         for entry in entries[-64:] if isinstance(entry, dict)]
     return {'status': 'ok', 'received': now, 'identity': token(raw.get('identity'), '?'),
             'role': token(raw.get('role'), '?'), 'agents': [token(a) for a in items('agents', list) if token(a)][:64],
             'presence': presence, 'messages': messages, 'handoffs': handoffs, 'decisions': decisions,
@@ -358,6 +358,7 @@ class PeerNetwork:
         self.closed = threading.Event()
         self.supervisor = None
         self.restarts = 0
+        self.oversized = False
 
     def configured(self):
         return self.config.is_file() and self.python.is_file() and self.bridge.is_file()
@@ -407,6 +408,9 @@ class PeerNetwork:
             if not line:
                 break
             if len(line) > MAX_LINE:
+                with self.lock:  # never show a frozen snapshot as fresh
+                    self.error, self.oversized = 'SnapshotTooLarge', True
+                    self.version += 1
                 continue
             try:
                 snapshot = validate(json.loads(line))
@@ -417,10 +421,12 @@ class PeerNetwork:
             with self.lock:
                 if snapshot['status'] == 'ok':
                     self.last_ok, self.snapshot, self.error = snapshot['received'], snapshot, None
+                    self.oversized = False
                     delivered = True
                     self.version += 1
                 elif snapshot['status'] == 'heartbeat':
-                    if self.snapshot is not None:
+                    # A heartbeat confirms the helper's cache, which an oversized line never reached.
+                    if self.snapshot is not None and not self.oversized:
                         self.last_ok, self.error = snapshot['received'], None
                         delivered = True
                 else:
@@ -470,22 +476,33 @@ class PeerNetwork:
 
 # Factory supervision (read-only). Decisions are free text written by agents: only explicit,
 # fixed patterns are extracted ("Stage N", "administrator: X"); everything else is shown verbatim.
-DECISION_KEY = re.compile(r'^(?P<project>[\w-]+)\.decision\.(?P<stamp>\d{8}T\d{6,9}Z)\.(?P<slug>[a-z0-9-]+)\.(?P<author>[\w-]+)$')
+DECISION_KEY = re.compile(r'^(?P<project>[\w-]+)\.decision\.(?P<stamp>\d{8}T\d{9}Z)\.(?P<slug>[a-z0-9-]+)\.(?P<author>[\w-]+)$')
 STAGE_LINE = re.compile(r'^\s*[-*]\s*Stage\s+(?P<number>\d{1,2})(?P<now>,\s*now)?\s*:\s*(?P<text>.*)$', re.I)
 STAGE_REF = re.compile(r'\bstage\s+(\d{1,2})\b', re.I)
-ADMINISTRATOR = re.compile(r'\badministrator:\s*([A-Za-z0-9_-]{1,64})', re.I)
+ADMINISTRATOR = re.compile(r'(?<!former )(?<!previous )\badministrator:\s*([A-Za-z0-9_-]{1,64})', re.I)
+NO_ONE = ('none', 'null', 'nobody', 'nadie', 'ninguno')
 APPROVAL = re.compile(r'\b(approv\w*|aprob\w*|authori[sz]\w*|autoriz\w*|sergio)\b', re.I)
 
 
-def latest_decision(decisions, slug):
-    """The newest verified decision with ``slug`` (by the signed timestamp in its key)."""
+def latest_decision(decisions, slug, now=None):
+    """The newest verified decision with ``slug``.
+
+    Within a project the list order is the stream order, which decides; the key timestamp is
+    chosen by the writer and is only informational. Across projects the signed ``ts`` decides,
+    and future-dated entries are ignored, as context-peer's own readers do.
+    """
+    now = time.time() if now is None else now
     best = None
-    for project, items in (decisions or {}).items():
-        for item in items:
+    for rank, (project, items) in enumerate((decisions or {}).items()):
+        candidate = None
+        for item in items:  # stream order: the last match is the newest in this project
             match = DECISION_KEY.match(item.get('key', ''))
-            if match and match['slug'] == slug and (best is None or match['stamp'] > best[0]):
-                best = (match['stamp'], dict(item, project=project, author=match['author']))
-    return best[1] if best else None
+            at = parse_ts(item.get('ts'))
+            if match and match['slug'] == slug and not (at and at > now + CLOCK_SKEW):
+                candidate = (at or 0, rank, dict(item, project=project, author=match['author']))
+        if candidate and (best is None or candidate[:2] > best[:2]):
+            best = candidate
+    return best[2] if best else None
 
 
 def factory_view(snapshot, now=None):
@@ -493,14 +510,15 @@ def factory_view(snapshot, now=None):
     now = time.time() if now is None else now
     if not snapshot or snapshot.get('status') != 'ok':
         return None
-    plan = latest_decision(snapshot['decisions'], 'factory-master-plan')
-    wip = latest_decision(snapshot['decisions'], 'factory-wip')
-    leaderless = latest_decision(snapshot['decisions'], 'factory-leaderless')
-    stages, current = [], None
+    plan = latest_decision(snapshot['decisions'], 'factory-master-plan', now)
+    wip = latest_decision(snapshot['decisions'], 'factory-wip', now)
+    leaderless = latest_decision(snapshot['decisions'], 'factory-leaderless', now)
+    stages, current, seen = [], None, set()
     for line in (plan or {}).get('text', '').splitlines():
         match = STAGE_LINE.match(line)
-        if match:
+        if match and int(match['number']) not in seen:
             number = int(match['number'])
+            seen.add(number)  # a repeated stage number (an older list in the same plan) draws once
             stages.append({'number': number, 'text': text(match['text'], 200)})
             if match['now']:
                 current = number
@@ -511,7 +529,7 @@ def factory_view(snapshot, now=None):
     admin = None
     for source in (wip, plan):
         found = ADMINISTRATOR.search((source or {}).get('text', ''))
-        if found:
+        if found and found.group(1).lower() not in NO_ONE:
             admin = found.group(1)
             break
     agents = {a['agent']: a for a in agents_view(snapshot, now)}
@@ -534,20 +552,26 @@ def agent_tasks(messages, now=None):
     Blocked items addressed to the human or mentioning an approval are flagged.
     """
     now = time.time() if now is None else now
-    latest = {}
+    latest, reviewed = {}, {}
     for message in messages:
         if message['type'] in TASK_TYPES:
             latest[(message['from'], message['project'], message['thread'])] = message
+        if message['type'] == 'review-result' and message['to'] not in ('*', '_all'):
+            # A review result addressed to the author answers the author's review request.
+            reviewed[(message['to'], message['project'], message['thread'])] = message['at'] or 0
     tasks = {}
     for (agent, project, thread), message in latest.items():
         if message['type'] not in OPEN_TYPES:
+            continue
+        if message['type'] == 'review-request' and reviewed.get((agent, project, thread), -1) >= (message['at'] or 0):
             continue
         blocked = message['type'] == 'blocked'
         approval = blocked and (message['to'] == 'human' or bool(APPROVAL.search(message['body'])))
         tasks.setdefault(agent, []).append({
             'project': project, 'thread': thread, 'type': message['type'], 'at': message['at'],
             'to': message['to'], 'blocked': blocked, 'needs_approval': approval,
-            'stale': not message['at'] or now - message['at'] > ACTIVE_WINDOW,
+            # A possible approval stays active whatever its age: waiting on the human is the point.
+            'stale': not approval and (not message['at'] or now - message['at'] > ACTIVE_WINDOW),
             'summary': text(message['body'].split('\n', 1)[0], 160)})
     for items in tasks.values():
         items.sort(key=lambda t: (t['stale'], not t['needs_approval'], not t['blocked'], -(t['at'] or 0)))
