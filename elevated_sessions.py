@@ -18,7 +18,7 @@ import psutil
 # The installed observer runs under -I from a root-owned application bundle.
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from process_terminal import controlling_terminal
+from process_terminal import controlling_terminal, without_suspended_duplicates
 
 TERMINALS = {'kitty', 'gnome-terminal-server', 'gnome-terminal-', 'konsole',
              'xterm', 'ptyxis', 'kgx', 'alacritty', 'ghostty', 'xfce4-terminal'}
@@ -54,18 +54,19 @@ def collect(uid, processes=None, now=None):
     if processes is None:
         from process_terminal import candidate_processes
         processes = candidate_processes(('codex', 'claude'), psutil)
-    sessions = []
+    entries = []
     for process in processes:
         try:
             if process.name().lower() not in ('codex', 'claude'):
                 continue
             record = describe(process, uid)
             if record:
-                sessions.append(record)
+                entries.append((process, (record['provider'], controlling_terminal(process)), record))
         except psutil.Error:
             continue
-        if len(sessions) >= MAX_SESSIONS:
+        if len(entries) >= MAX_SESSIONS:
             break
+    sessions = without_suspended_duplicates(entries, psutil)
     return {'version': 1, 'uid': uid, 'heartbeat': time.time() if now is None else now,
             'sessions': sorted(sessions, key=lambda row: (row['created_at'], row['pid']))}
 

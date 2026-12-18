@@ -70,7 +70,7 @@ tiamos on
 
 Linux discovery reads each process's current controlling-terminal identity, so tabs opened after the monitor or observer starts are discovered without a restart.
 
-The installer copies a root-owned observer and enables `agentlings-observer@<desktop-uid>.service`. It accepts only live elevated CLI processes descended from that user's terminal. Background servers and other users' processes are excluded. Without activity access, companions show **Admin 1**, **Admin 2**, etc., with an explicitly unknown state.
+The installer copies a root-owned observer and enables `agentlings-observer@<desktop-uid>.service`. It accepts only live elevated CLI processes descended from that user's terminal. Background servers and other users' processes are excluded. A CLI client suspended in its shell (Ctrl+Z) or a zombie is hidden only when a live client of the same provider shares its terminal, both here and in normal discovery: Claude Code reports the suspended client and the one started next in that tab as the same session, which would otherwise appear twice. A lone suspended session stays visible; debugger stops (Linux `tracing-stop`) are never treated as suspended. Without activity access, companions show **Admin 1**, **Admin 2**, etc., with an explicitly unknown state.
 
 For Codex clients running as root, opt into sanitized local activity and Kitty pane focus:
 

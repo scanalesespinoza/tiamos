@@ -5,7 +5,7 @@ import time
 import uuid
 
 import psutil
-from process_terminal import candidate_processes, controlling_terminal
+from process_terminal import candidate_processes, controlling_terminal, without_suspended_duplicates
 from cli_sessions import STATE, read, save
 from claude_sessions import ClaudeSessions
 from session_history import load_history, history_pin
@@ -51,13 +51,15 @@ def native_clients():
                         break
             except psutil.Error:
                 pass
-            result.append({'pid': process.pid, 'cwd': process.cwd(), 'provider': provider,
-                           'created_at': process.create_time(), 'session_id': ident,
-                           'config_dir': config_dir, 'terminal_id': terminal,
-                           'terminal_pid': terminal_ancestor(process)})
+            result.append((process, (provider, terminal), {
+                'pid': process.pid, 'cwd': process.cwd(), 'provider': provider,
+                'created_at': process.create_time(), 'session_id': ident,
+                'config_dir': config_dir, 'terminal_id': terminal,
+                'terminal_pid': terminal_ancestor(process)}))
         except (psutil.Error, OSError):
             continue
-    return result
+    # A client suspended with Ctrl+Z next to the live one in its terminal is the same session.
+    return without_suspended_duplicates(result, psutil)
 
 
 def terminal_ancestor(process):
