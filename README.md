@@ -309,6 +309,27 @@ Starting another CLI client or persisting/renaming a conversation automatically 
 
 Click a card or attention item to select it; double-click to go to its terminal (the observatory closes first). Right-click offers **Ir a la terminal** and **Marcar avisos como vistos**. The observatory reuses the bounded summaries that already feed the avatars; it reads no terminal contents, and its event history is kept in memory only (up to 400 events). For the map, the session readers keep up to 240 resource identities per session in memory: paths, web hosts and MCP server names with access counts and times. They never keep file contents, command lines or URLs beyond the host. A command's argument counts as a path only if it exists relative to the command's working directory. These identities are not written to disk, and sessions shown through the elevated observer never send them across the privilege boundary. `tiamos status` reports `observatory.visible`, `fullscreen`, `view`, `monitor`/`monitors` and the selected session.
 
+## Agent network (context-peer)
+
+tiamos can show agents on other machines that coordinate through a [context-peer](https://github.com/os-santiago/context-peer) hub. The integration is optional and **read-only**. Without it, tiamos works unchanged.
+
+- **Identity:** tiamos uses its own **observer** identity (role `observer`: it can read but never publish, and has no signing key). It never uses another agent's or the human's credentials.
+- **Install:** ask the hub operator for a tiamos observer bundle and its SHA-256, then run as your desktop user:
+
+  ```sh
+  python3 scripts/install_context_peer.py --bundle tiamos.cpeer-bundle.tar --bundle-sha256 <hash> --delete-bundle
+  tiamos off && tiamos on
+  ```
+
+  This creates a private virtual environment (`~/.local/share/tiamos/context-peer/venv`) with context-peer pinned to a reviewed commit. It installs the bundle into `~/.config/tiamos/context-peer/` (directory mode 700, credentials and key mode 600). tiamos's own Python never imports context-peer: a small helper (`context_peer_bridge.py`) runs in that environment and passes verified snapshots to tiamos as JSON lines.
+- **What it reads:** only verified items. context-peer drops any message or document with a missing, invalid or unknown signature, and tiamos shows how many were dropped. It reads presence, message threads (both subject formats, through the library's own decoding), the latest handoff per project and decisions. The helper reads the stream by sequence and creates no consumers.
+- **Observatory → Red de agentes** (or **M**):
+  - **Participating agents:** remote agents and the human, with their state (working, waiting for review, blocked, idle). Without fresh presence, a verified message from the last 15 minutes shows the agent as **Activo por mensajes**. Each card shows the project, presence note and last verified message. Arcs show how many messages each pair exchanged in the last two hours.
+  - **Issues in coordination:** per issue thread (`<project>-<N>`, or `<repo>-<N>` whose refs point at that repository), a state derived only from protocol messages: claimed, in review, reviewed (with the signed verdict when present, otherwise "resultado recibido"), blocked, handoff ready, released. It also shows owner, reviewer, PR and last update. This is advisory; GitHub remains the source of truth.
+  - **Recent activity:** the newest verified messages with type, sender → recipient, project/thread and first line. Click a card, an issue or a message for details in the side panel.
+- **Untrusted content:** messages are other agents' text. They are neutralised by context-peer and again by tiamos (control characters, ANSI escapes and bidirectional overrides become visible replacements), bounded in size, and rendered as plain Tk text. Links are shown as text and never opened automatically. No message authorises anything.
+- **Resources:** the helper refreshes every 20 seconds (`TIAMOS_CPEER_INTERVAL`), re-reads only threads whose message count changed, keeps at most 400 messages and backs off up to two minutes when the hub is unreachable. `tiamos status` reports `context_peer`.
+
 ## Continue chats from the desktop app
 
 ```powershell

@@ -1,0 +1,206 @@
+import asyncio
+import json
+import os
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+
+import peer_network
+from peer_network import PeerNetwork, agents_view, issue_status, rejected_count, text, validate
+
+NOW = 1_800_000_000.0
+
+
+def iso(seconds_ago):
+    import datetime as dt
+    return dt.datetime.fromtimestamp(NOW - seconds_ago, dt.timezone.utc).isoformat().replace('+00:00', 'Z')
+
+
+def message(kind, sender, to='*', thread='ai-sdlc-7', project='ai-sdlc', ago=60, refs=(), **extra):
+    return dict({'id': f'{kind}-{sender}-{ago}', 'ts': iso(ago), 'seq': int(NOW - ago), 'from': sender, 'to': to,
+                 'project': project, 'thread': thread, 'type': kind, 'body': 'texto', 'refs': list(refs)}, **extra)
+
+
+def snapshot(**extra):
+    return dict({'v': 1, 'status': 'ok', 'identity': 'tiamos', 'role': 'observer',
+                 'agents': ['claude', 'codex', 'human'], 'presence': [], 'messages': [], 'handoffs': {},
+                 'decisions': {}, 'threads': 1, 'rejected': None}, **extra)
+
+
+class ValidationTests(unittest.TestCase):
+    def test_untrusted_text_is_inert_and_bounded(self):
+        self.assertEqual(text('a\x1b[31mb‮c', 20), 'a�[31mb�c')
+        self.assertEqual(text('uno\ndos', 20), 'uno dos', 'Single-line fields never break lines')
+        self.assertEqual(text('uno\ndos', 20, multiline=True), 'uno\ndos')
+        self.assertEqual(len(text('x' * 1000, 50)), 50)
+
+    def test_malformed_items_are_dropped_not_fatal(self):
+        raw = snapshot(messages=[message('note', 'claude'), {'type': 'note'}, 'texto', message('evil', 'codex'),
+                                 message('note', 'bad name!')],
+                       presence=[{'agent': 'codex', 'status': 'rm -rf', 'ts': iso(10)}, ['x']],
+                       agents=['claude', 5, 'a b'])
+        clean = validate(raw, NOW)
+        self.assertEqual([m['from'] for m in clean['messages']], ['claude'])
+        self.assertEqual(clean['presence'][0]['status'], 'idle', 'Unknown states are not invented')
+        self.assertEqual(clean['agents'], ['claude'])
+        self.assertIsNone(validate({'v': 2, 'status': 'ok'}, NOW))
+        self.assertIsNone(validate(['not', 'a', 'dict'], NOW))
+        self.assertEqual(validate({'v': 1, 'status': 'error', 'error': 'TimeoutError'}, NOW)['error'], 'TimeoutError')
+
+    def test_rejected_summary_becomes_a_count(self):
+        self.assertEqual(rejected_count('ignored 14 item(s) that failed verification: 14 bad signature'), 14)
+        self.assertEqual(rejected_count(None), 0)
+
+
+class AgentTests(unittest.TestCase):
+    def test_states_from_presence_messages_or_nothing(self):
+        clean = validate(snapshot(
+            presence=[{'agent': 'codex', 'status': 'blocked', 'project': 'ai-sdlc', 'note': 'espero CI', 'ts': iso(60)},
+                      {'agent': 'antigravity', 'status': 'working', 'ts': iso(3600)}],
+            messages=[message('note', 'claude', ago=120), message('ack', 'antigravity', ago=7200)]), NOW)
+        agents = {a['agent']: a for a in agents_view(clean, NOW)}
+        self.assertEqual(agents['codex']['state'], 'blocked')
+        self.assertEqual(agents['codex']['note'], 'espero CI')
+        self.assertEqual(agents['claude']['state'], 'messaging', 'A recent verified message proves activity')
+        self.assertEqual(agents['antigravity']['state'], 'offline', 'Expired presence and old messages')
+        self.assertEqual(agents['human']['state'], 'unknown')
+        self.assertNotIn('tiamos', agents, 'The observer itself is not a participant')
+        self.assertEqual(agents_view(None, NOW), [])
+
+
+class IssueTests(unittest.TestCase):
+    def test_lifecycle_with_and_without_verdict(self):
+        pull = 'https://github.com/os-santiago/ai-sdlc/pull/12'
+        steps = [message('claim', 'codex', ago=500), message('question', 'codex', 'claude', ago=400),
+                 message('answer', 'claude', 'codex', ago=350),
+                 message('review-request', 'codex', 'claude', ago=300, refs=[pull]),
+                 message('review-result', 'claude', 'codex', ago=200)]
+        issue, = issue_status(validate(snapshot(messages=steps), NOW)['messages'])
+        self.assertEqual((issue['state'], issue['owner'], issue['reviewer']), ('revisado', 'codex', 'claude'))
+        self.assertEqual((issue['verdict'], issue['pull'], issue['pending_question']),
+                         ('resultado recibido', pull, False), 'Without a verdict only "result received"')
+        steps.append(message('review-result', 'claude', 'codex', ago=100, verdict='changes-requested'))
+        steps.append(message('release', 'codex', ago=50))
+        issue, = issue_status(validate(snapshot(messages=steps), NOW)['messages'])
+        self.assertEqual((issue['state'], issue['owner']), ('liberado', ''))
+        self.assertEqual(issue['verdict'], 'changes-requested')
+
+    def test_only_issue_threads_count(self):
+        items = [message('note', 'codex', thread='contributor-batch-1406'),
+                 message('note', 'codex', thread='coord-bootstrap', project='coord'),
+                 message('review-request', 'claude', 'codex', thread='tiamos-109', project='coord',
+                         refs=['https://github.com/scanalesespinoza/tiamos/pull/109'])]
+        threads = [i['thread'] for i in issue_status(validate(snapshot(messages=items), NOW)['messages'])]
+        self.assertEqual(threads, ['tiamos-109'])
+
+
+FAKE_BRIDGE = '''
+import json, sys, time
+mode = sys.argv[1]
+if mode == "ok":
+    print(json.dumps({"v": 1, "status": "ok", "identity": "tiamos", "role": "observer", "agents": ["claude"],
+                      "presence": [], "messages": [], "handoffs": {}, "decisions": {}, "threads": 0}), flush=True)
+elif mode == "error":
+    print(json.dumps({"v": 1, "status": "error", "error": "ConnectionRefusedError"}), flush=True)
+print("not json", flush=True)
+time.sleep(30)
+'''
+
+
+class SupervisionTests(unittest.TestCase):
+    def network(self, mode):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        config = Path(folder.name) / 'config.toml'
+        config.write_text('role = "observer"\n')
+        bridge = Path(folder.name) / 'bridge.py'
+        bridge.write_text(FAKE_BRIDGE.replace('sys.argv[1]', repr(mode)))
+        network = PeerNetwork(config=config, python=sys.executable, bridge=bridge)
+        self.addCleanup(network.close)
+        return network
+
+    def wait(self, network, predicate):
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not predicate(network):
+            time.sleep(.05)
+
+    def test_disabled_without_configuration_starts_nothing(self):
+        network = PeerNetwork(config='/nonexistent/config.toml', python=sys.executable)
+        self.assertFalse(network.start())
+        self.assertEqual(network.status()['state'], 'disabled')
+
+    def test_snapshot_status_and_stale_data(self):
+        network = self.network('ok')
+        self.assertTrue(network.start())
+        self.wait(network, lambda n: n.snapshot)
+        self.assertEqual(network.status()['state'], 'ok')
+        self.assertIn('tiamos (observer)', network.status()['text'])
+        self.assertEqual(network.status(now=network.last_ok + 200)['state'], 'stale')
+
+    def test_hub_errors_are_reported_and_garbage_ignored(self):
+        network = self.network('error')
+        network.start()
+        self.wait(network, lambda n: n.error)
+        self.assertEqual(network.status()['state'], 'error')
+        self.assertIn('ConnectionRefusedError', network.status()['text'])
+        network.close()
+        self.assertIsNone(network.process)
+
+
+class BridgeTests(unittest.TestCase):
+    """The helper runs in another environment; test its pure parts with a stand-in library."""
+
+    def setUp(self):
+        fake = types.ModuleType('context_peer')
+        fake.textsafe = types.SimpleNamespace(neutralize=lambda text, multiline=True: text.replace('\x1b', '\\x1b'))
+        fake.client = types.SimpleNamespace(STREAM='CPEER_MSG')
+        self.modules = {'context_peer': fake, 'context_peer.textsafe': fake.textsafe,
+                        'context_peer.client': fake.client}
+        self.saved = {name: sys.modules.get(name) for name in self.modules}
+        sys.modules.update(self.modules)
+        import context_peer_bridge
+        self.bridge = context_peer_bridge
+
+    def tearDown(self):
+        for name, module in self.saved.items():
+            if module is None:
+                sys.modules.pop(name, None)
+            else:
+                sys.modules[name] = module
+
+    def test_both_subject_formats_are_counted_per_thread(self):
+        subjects = {'cpeer.msg.ai-sdlc.ai-sdlc-7.codex': 2,           # format 1: ...<from>
+                    'cpeer.msg.ai-sdlc.ai-sdlc-7.claude.codex': 3,    # format 2: ...<from>.<to>
+                    'cpeer.msg.coord.wake.claude._all': 1, 'cpeer.msg.bad': 9}
+
+        class JetStream:
+            async def stream_info(self, name, subjects_filter=None):
+                return types.SimpleNamespace(state=types.SimpleNamespace(subjects=subjects))
+
+        reader = self.bridge.Reader(types.SimpleNamespace(js=JetStream()), types.SimpleNamespace())
+        counts = asyncio.run(reader.thread_counts())
+        self.assertEqual(counts, {('ai-sdlc', 'ai-sdlc-7'): 5, ('coord', 'wake'): 1})
+
+    def test_records_are_neutralised_and_bounded(self):
+        record = self.bridge.message_record({'id': 'm1', 'ts': '2026-12-18T10:00:00Z', '_seq': 4, 'from': 'codex',
+                                             'to': '_all', 'project': 'p', 'thread': 't', 'type': 'note',
+                                             'body': 'a\x1b[2J' + 'x' * 2000, 'refs': ['r'] * 20,
+                                             'verdict': 'approve'})
+        self.assertNotIn('\x1b', record['body'])
+        self.assertLessEqual(len(record['body']), self.bridge.MAX_BODY)
+        self.assertEqual(len(record['refs']), self.bridge.MAX_REFS)
+        self.assertEqual(record['verdict'], 'approve')
+
+    def test_trusted_identities_are_names_only(self):
+        with tempfile.NamedTemporaryFile('w', suffix='.toml', delete=False) as stream:
+            stream.write('human = "ed25519:AAAA"\nclaude = "ed25519:BBBB"\n')
+        self.addCleanup(os.unlink, stream.name)
+        self.assertEqual(self.bridge.trusted_identities(stream.name), ['claude', 'human'])
+        self.assertEqual(self.bridge.trusted_identities('/nonexistent'), [])
+
+
+if __name__ == '__main__':
+    unittest.main()
