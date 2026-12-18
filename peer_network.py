@@ -66,8 +66,11 @@ def validate(raw, now=None):
         return None
     if raw['status'] == 'error':
         return {'status': 'error', 'error': text(raw.get('error'), 120), 'received': now}
+    def items(key, kind):
+        value = raw.get(key)
+        return value if isinstance(value, kind) else kind()
     presence = []
-    for entry in raw.get('presence') or []:
+    for entry in items('presence', list):
         if not isinstance(entry, dict) or not token(entry.get('agent')):
             continue
         status = entry.get('status') if entry.get('status') in STATES else 'idle'
@@ -75,30 +78,32 @@ def validate(raw, now=None):
                          'project': token(entry.get('project')), 'note': text(entry.get('note'), 200),
                          'at': parse_ts(entry.get('ts'))})
     messages = []
-    for item in (raw.get('messages') or [])[-400:]:
+    for item in items('messages', list)[-400:]:
         if not isinstance(item, dict) or item.get('type') not in MESSAGE_TYPES or not token(item.get('from')):
             continue
-        refs = [text(ref, 300) for ref in (item.get('refs') or [])[:8] if isinstance(ref, str)]
+        refs = item.get('refs') if isinstance(item.get('refs'), list) else []
+        refs = [text(ref, 300) for ref in refs[:8] if isinstance(ref, str)]
         verdict = item.get('verdict') if item.get('verdict') in VERDICTS else None
-        messages.append({'id': token(item.get('id'), ''), 'at': parse_ts(item.get('ts')),
-                         'seq': item['seq'] if isinstance(item.get('seq'), int) else 0,
+        seq = item['seq'] if isinstance(item.get('seq'), int) and not isinstance(item.get('seq'), bool) else 0
+        messages.append({'id': token(item.get('id')) or f'seq-{seq}-{len(messages)}', 'at': parse_ts(item.get('ts')),
+                         'seq': seq,
                          'from': token(item['from']), 'to': token(item.get('to'), '*'),
                          'project': token(item.get('project')), 'thread': token(item.get('thread')),
                          'type': item['type'], 'body': text(item.get('body'), 600, multiline=True),
                          'refs': refs, 'reply_to': token(item.get('reply_to')) or None, 'verdict': verdict})
     messages.sort(key=lambda m: (m['at'] or 0, m['seq']))
-    handoffs = {token(p): text((h or {}).get('key'), 200) for p, h in (raw.get('handoffs') or {}).items()
+    handoffs = {token(p): text(h.get('key'), 200) for p, h in items('handoffs', dict).items()
                 if token(p) and isinstance(h, dict)}
     decisions = {}
-    for project, items in (raw.get('decisions') or {}).items():
-        if token(project) and isinstance(items, list):
+    for project, entries in items('decisions', dict).items():
+        if token(project) and isinstance(entries, list):
             decisions[token(project)] = [{k: text(v, 400 if k == 'text' else 120, k == 'text')
-                                          for k, v in item.items() if isinstance(v, str) and token(k)}
-                                         for item in items[-20:] if isinstance(item, dict)]
+                                          for k, v in entry.items() if isinstance(v, str) and token(k)}
+                                         for entry in entries[-20:] if isinstance(entry, dict)]
     return {'status': 'ok', 'received': now, 'identity': token(raw.get('identity'), '?'),
-            'role': token(raw.get('role'), '?'), 'agents': [token(a) for a in raw.get('agents') or [] if token(a)][:64],
+            'role': token(raw.get('role'), '?'), 'agents': [token(a) for a in items('agents', list) if token(a)][:64],
             'presence': presence, 'messages': messages, 'handoffs': handoffs, 'decisions': decisions,
-            'threads': raw['threads'] if isinstance(raw.get('threads'), int) else 0,
+            'threads': raw['threads'] if isinstance(raw.get('threads'), int) and not isinstance(raw.get('threads'), bool) else 0,
             'rejected': rejected_count(raw.get('rejected'))}
 
 
@@ -204,38 +209,66 @@ def ago(seconds):
     return f'hace {seconds // 86400} d'
 
 
-class PeerNetwork:
-    """Supervise the read-only helper; never block the UI thread."""
+# Only what the helper needs: never the desktop's tokens or agent sockets.
+ENV_ALLOW = ('HOME', 'PATH', 'LANG', 'LANGUAGE', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'TMPDIR')
 
-    def __init__(self, config=CONFIG, python=PYTHON, bridge=BRIDGE):
+
+class PeerNetwork:
+    """Supervise the read-only helper: restart it with backoff; never block the UI thread."""
+
+    def __init__(self, config=CONFIG, python=PYTHON, bridge=BRIDGE, backoff=5.0):
         self.config, self.python, self.bridge = Path(config), Path(python), Path(bridge)
+        self.initial_backoff = backoff
         self.process = None
         self.snapshot = None
         self.last_ok = None
         self.error = None
         self.version = 0
         self.lock = threading.Lock()
+        self.closed = threading.Event()
+        self.supervisor = None
+        self.restarts = 0
 
     def configured(self):
         return self.config.is_file() and self.python.is_file() and self.bridge.is_file()
 
-    def start(self):
-        if self.process or not self.configured():
-            return False
-        env = {key: value for key, value in os.environ.items() if not key.startswith('CPEER_')}
+    def environment(self):
+        env = {key: value for key, value in os.environ.items() if key in ENV_ALLOW or key.startswith('LC_')}
         env.update(CPEER_CONFIG=str(self.config), CPEER_STATE_DIR=str(self.config.parent / 'state'))
-        try:
-            self.process = subprocess.Popen([str(self.python), '-I', str(self.bridge)], stdin=subprocess.DEVNULL,
-                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
-                                            start_new_session=True)
-        except OSError as error:
-            self.error = type(error).__name__
+        return env
+
+    def start(self):
+        if self.supervisor or not self.configured():
             return False
-        threading.Thread(target=self._read, daemon=True).start()
+        self.supervisor = threading.Thread(target=self._supervise, daemon=True)
+        self.supervisor.start()
         return True
 
-    def _read(self):
-        stream = self.process.stdout
+    def _supervise(self):
+        backoff = self.initial_backoff
+        while not self.closed.is_set():
+            try:
+                process = subprocess.Popen([str(self.python), '-I', str(self.bridge)], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                           env=self.environment(), start_new_session=True)
+            except OSError as error:
+                with self.lock:
+                    self.error = type(error).__name__
+                    self.version += 1
+            else:
+                with self.lock:
+                    self.process = process
+                if self._read(process):
+                    backoff = self.initial_backoff  # it delivered data: the next failure retries quickly
+                self._stop(process)
+            if self.closed.wait(backoff):
+                break
+            self.restarts += 1
+            backoff = min(120.0, backoff * 2)
+
+    def _read(self, process):
+        delivered = False
+        stream = process.stdout
         while True:
             try:
                 line = stream.readline(MAX_LINE + 1)
@@ -247,38 +280,37 @@ class PeerNetwork:
                 continue
             try:
                 snapshot = validate(json.loads(line))
-            except (ValueError, UnicodeDecodeError):
+            except Exception:  # noqa: BLE001 - any malformed line is skipped, the reader lives on
                 continue
             if snapshot is None:
                 continue
             with self.lock:
                 if snapshot['status'] == 'ok':
-                    self.snapshot, self.last_ok, self.error = snapshot, snapshot['received'], None
+                    self.last_ok, self.snapshot, self.error = snapshot['received'], snapshot, None
+                    delivered = True
                 else:
                     self.error = snapshot['error']
                 self.version += 1
+        return delivered
 
     def status(self, now=None):
         now = time.time() if now is None else now
         if not self.configured():
             return {'state': 'disabled', 'text': 'context-peer no configurado'}
-        if self.process is not None and self.process.poll() is not None and not self.snapshot:
-            return {'state': 'error', 'text': 'El lector de context-peer terminó'}
-        if self.error and not self.snapshot:
-            return {'state': 'error', 'text': f'Sin conexión con el hub ({self.error}); reintentando'}
-        if not self.snapshot:
+        with self.lock:
+            snapshot, last_ok, error = self.snapshot, self.last_ok, self.error
+        if error and not snapshot:
+            return {'state': 'error', 'text': f'Sin conexión con el hub ({error}); reintentando'}
+        if not snapshot:
             return {'state': 'connecting', 'text': 'Conectando con el hub de context-peer…'}
-        age = now - self.last_ok
-        if age > STALE_AFTER or self.error:
+        age = now - last_ok
+        if age > STALE_AFTER or error:
             return {'state': 'stale', 'text': f'Datos de context-peer sin actualizar ({ago(age)})'}
-        snapshot = self.snapshot
         return {'state': 'ok', 'text': f"Conectado como {snapshot['identity']} ({snapshot['role']}) · "
                                        f"{len(snapshot['messages'])} mensajes verificados · {ago(age)}"}
 
-    def close(self):
-        process, self.process = self.process, None
-        if not process:
-            return
+    @staticmethod
+    def _stop(process):
         if process.poll() is None:
             process.terminate()
             try:
@@ -290,3 +322,12 @@ class PeerNetwork:
             process.stdout.close()
         except (OSError, ValueError):
             pass
+
+    def close(self):
+        self.closed.set()
+        with self.lock:
+            process, self.process = self.process, None
+        if process:
+            self._stop(process)
+        if self.supervisor:
+            self.supervisor.join(timeout=5)

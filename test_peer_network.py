@@ -100,6 +100,15 @@ class IssueTests(unittest.TestCase):
 FAKE_BRIDGE = '''
 import json, sys, time
 mode = sys.argv[1]
+if mode == "malformed":
+    for bad in ({"v": 1, "status": "ok", "presence": 5}, {"v": 1, "status": "ok", "messages": {}},
+                {"v": 1, "status": "ok", "handoffs": [1]}, {"v": 1, "status": "ok", "agents": 3},
+                {"v": 1, "status": "ok", "messages": [{"type": "note", "from": "codex", "refs": 5}]}):
+        print(json.dumps(bad), flush=True)
+    mode = "ok"
+if mode == "exit":
+    print(json.dumps({"v": 1, "status": "error", "error": "Boom"}), flush=True)
+    sys.exit(1)
 if mode == "ok":
     print(json.dumps({"v": 1, "status": "ok", "identity": "tiamos", "role": "observer", "agents": ["claude"],
                       "presence": [], "messages": [], "handoffs": {}, "decisions": {}, "threads": 0}), flush=True)
@@ -111,14 +120,14 @@ time.sleep(30)
 
 
 class SupervisionTests(unittest.TestCase):
-    def network(self, mode):
+    def network(self, mode, backoff=5.0):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         config = Path(folder.name) / 'config.toml'
         config.write_text('role = "observer"\n')
         bridge = Path(folder.name) / 'bridge.py'
         bridge.write_text(FAKE_BRIDGE.replace('sys.argv[1]', repr(mode)))
-        network = PeerNetwork(config=config, python=sys.executable, bridge=bridge)
+        network = PeerNetwork(config=config, python=sys.executable, bridge=bridge, backoff=backoff)
         self.addCleanup(network.close)
         return network
 
@@ -139,6 +148,33 @@ class SupervisionTests(unittest.TestCase):
         self.assertEqual(network.status()['state'], 'ok')
         self.assertIn('tiamos (observer)', network.status()['text'])
         self.assertEqual(network.status(now=network.last_ok + 200)['state'], 'stale')
+
+    def test_reader_survives_malformed_snapshots(self):
+        network = self.network('malformed')
+        network.start()
+        self.wait(network, lambda n: n.snapshot)
+        self.assertEqual(network.status()['state'], 'ok', 'Bad containers are skipped, not fatal')
+
+    def test_a_dead_helper_is_restarted_with_backoff(self):
+        network = self.network('exit', backoff=0.05)
+        network.start()
+        self.wait(network, lambda n: n.restarts >= 2)
+        self.assertGreaterEqual(network.restarts, 2)
+        self.assertIn('Boom', network.status()['text'])
+
+    def test_helper_environment_is_an_allowlist(self):
+        network = self.network('ok')
+        previous = {key: os.environ.get(key) for key in ('GH_TOKEN', 'SSH_AUTH_SOCK', 'LC_ALL')}
+        os.environ.update(GH_TOKEN='secret', SSH_AUTH_SOCK='/tmp/agent', LC_ALL='C.UTF-8')
+        try:
+            env = network.environment()
+        finally:
+            for key, value in previous.items():
+                os.environ.pop(key, None) if value is None else os.environ.__setitem__(key, value)
+        self.assertNotIn('GH_TOKEN', env)
+        self.assertNotIn('SSH_AUTH_SOCK', env)
+        self.assertEqual(env['LC_ALL'], 'C.UTF-8')
+        self.assertEqual(env['CPEER_CONFIG'], str(network.config))
 
     def test_hub_errors_are_reported_and_garbage_ignored(self):
         network = self.network('error')
@@ -184,6 +220,44 @@ class BridgeTests(unittest.TestCase):
         counts = asyncio.run(reader.thread_counts())
         self.assertEqual(counts, {('ai-sdlc', 'ai-sdlc-7'): 5, ('coord', 'wake'): 1})
 
+    def test_crafted_subjects_and_failing_threads_never_blind_the_view(self):
+        subjects = {'cpeer.msg._x.t.a': 50, 'cpeer.msg.p.bad thread.a': 40,     # refused by the library rule
+                    'cpeer.msg.ai-sdlc.ai-sdlc-7.codex': 2, 'cpeer.msg.coord.junk.mallory': 9}
+
+        class JetStream:
+            async def stream_info(self, name, subjects_filter=None):
+                return types.SimpleNamespace(state=types.SimpleNamespace(subjects=subjects))
+
+        class Peer:
+            js = JetStream()
+
+            async def thread(self, project, thread):
+                if thread == 'junk':
+                    raise ValueError('unverifiable')
+                return [{'id': 'm1', 'ts': '2026-12-18T10:00:00Z', '_seq': 1, 'from': 'codex', 'to': 'claude',
+                         'project': project, 'thread': thread, 'type': 'note', 'body': 'hola', 'refs': []}]
+
+            async def presence_list(self):
+                return []
+
+            async def handoff_latest(self, project):
+                raise LookupError
+
+            async def decision_list(self, project):
+                return []
+
+            def rejected_summary(self):
+                return None
+
+        reader = self.bridge.Reader(Peer(), types.SimpleNamespace(agent='tiamos', role='observer',
+                                                                  trusted_keys='/nonexistent'))
+        snapshot = asyncio.run(reader.snapshot())
+        self.assertEqual(snapshot['status'], 'ok')
+        self.assertEqual([m['thread'] for m in snapshot['messages']], ['ai-sdlc-7'])
+        self.assertEqual(snapshot['threads'], 2, 'Subjects the library would refuse are skipped')
+        self.assertEqual(list(asyncio.run(reader.thread_counts()))[0], ('ai-sdlc', 'ai-sdlc-7'),
+                         'Threads with verified messages rank before junk')
+
     def test_records_are_neutralised_and_bounded(self):
         record = self.bridge.message_record({'id': 'm1', 'ts': '2026-12-18T10:00:00Z', '_seq': 4, 'from': 'codex',
                                              'to': '_all', 'project': 'p', 'thread': 't', 'type': 'note',
@@ -204,3 +278,30 @@ class BridgeTests(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InstallerTests(unittest.TestCase):
+    def test_writer_bundles_are_refused_before_anything_is_installed(self):
+        import importlib.util
+        import io
+        import tarfile
+        spec = importlib.util.spec_from_file_location('install_context_peer', Path(__file__).parent / 'scripts' / 'install_context_peer.py')
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+
+        def bundle(manifest):
+            path = Path(folder.name) / f"b{len(list(Path(folder.name).iterdir()))}.tar"
+            with tarfile.open(path, 'w') as tar:
+                data = json.dumps(manifest).encode()
+                info = tarfile.TarInfo('manifest.json')
+                info.size = len(data)
+                tar.addfile(info, io.BytesIO(data))
+            return path
+
+        self.assertEqual(installer.bundle_role(bundle({'format': 1, 'role': 'observer'})), 'observer')
+        self.assertIsNone(installer.bundle_role(bundle({'format': 1})), 'A signing agent bundle has no role')
+        broken = Path(folder.name) / 'broken.tar'
+        broken.write_bytes(b'not a tar')
+        self.assertIsNone(installer.bundle_role(broken))

@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import sys
 import time
 import tomllib
@@ -25,6 +26,11 @@ MAX_BODY = 600
 MAX_REFS = 8
 MAX_REF = 300
 MAX_THREADS = 200
+MAX_REREADS = 40
+# context-peer's own token rule (envelope.check_token). Raw stream subjects are
+# untrusted: any hub user can store bytes on any subject, so a subject token
+# that the library would refuse is skipped instead of failing the snapshot.
+TOKEN = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$')
 
 
 def emit(record):
@@ -73,6 +79,7 @@ class Reader:
         self.peer, self.cfg = peer, cfg
         self.counts = {}
         self.threads = {}
+        self.verified = set()  # threads that produced at least one verified message
 
     async def thread_counts(self):
         from context_peer.client import STREAM
@@ -81,23 +88,39 @@ class Reader:
         for subject, count in (info.state.subjects or {}).items():
             parts = subject.split('.')
             # Both subject formats (5 and 6 tokens) start cpeer.msg.<project>.<thread>.
-            if len(parts) >= 5:
+            if len(parts) >= 5 and TOKEN.match(parts[2]) and TOKEN.match(parts[3]):
                 counts[(parts[2], parts[3])] = counts.get((parts[2], parts[3]), 0) + count
-        return dict(sorted(counts.items(), key=lambda item: -item[1])[:MAX_THREADS])
+        # Threads with verified messages come first, so junk subjects cannot push them out.
+        ranked = sorted(counts.items(), key=lambda item: (item[0] not in self.verified, -item[1]))
+        return dict(ranked[:MAX_THREADS])
 
     async def snapshot(self):
         peer = self.peer
         presence = [presence_record(entry) for entry in await peer.presence_list()]
         counts = await self.thread_counts()
+        rereads = 0
         for key, count in counts.items():
             # Re-read only threads that changed; thread() verifies every message.
-            if self.counts.get(key) != count:
-                self.threads[key] = [message_record(env) for env in await peer.thread(*key)]
+            if self.counts.get(key) == count or rereads >= MAX_REREADS:
+                continue
+            rereads += 1
+            self.counts[key] = count  # also on failure: a bad thread is not retried every cycle
+            try:
+                messages = [message_record(env) for env in await peer.thread(*key)]
+            except Exception:  # noqa: BLE001 - one bad thread never blinds the whole view
+                continue
+            self.threads[key] = messages
+            if messages:
+                self.verified.add(key)
+            else:
+                self.verified.discard(key)
         self.threads = {key: value for key, value in self.threads.items() if key in counts}
-        self.counts = counts
+        self.counts = {key: value for key, value in self.counts.items() if key in counts}
         messages = sorted((m for thread in self.threads.values() for m in thread),
                           key=lambda m: (m['ts'], m['seq']))[-MAX_MESSAGES:]
-        projects = sorted({project for project, _ in counts} | {p['project'] for p in presence if p['project']})
+        # Only projects seen in verified data: junk subjects cannot steer these reads.
+        projects = sorted({m['project'] for m in messages if m['project']} |
+                          {p['project'] for p in presence if p['project']})
         handoffs, decisions = {}, {}
         for project in projects[:32]:
             try:

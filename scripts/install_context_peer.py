@@ -14,8 +14,10 @@ import argparse
 import hashlib
 import os
 from pathlib import Path
+import json
 import subprocess
 import sys
+import tarfile
 import tomllib
 import venv
 
@@ -34,6 +36,19 @@ def sha256(path):
     return digest.hexdigest()
 
 
+def bundle_role(path):
+    """The role in the bundle's manifest (the only member read; it holds no secrets)."""
+    try:
+        with tarfile.open(path, 'r') as tar:
+            member = tar.getmember('manifest.json')
+            if not member.isfile() or member.size > 64 * 1024:
+                return None
+            manifest = json.loads(tar.extractfile(member).read().decode('utf-8'))
+    except (OSError, KeyError, ValueError, tarfile.TarError, AttributeError):
+        return None
+    return manifest.get('role') if isinstance(manifest, dict) else None
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--bundle', required=True, type=Path, help="the operator's tiamos onboarding bundle")
@@ -48,6 +63,10 @@ def main():
         parser.error(f'Bundle not found: {args.bundle}')
     if sha256(args.bundle) != args.bundle_sha256.strip().lower():
         raise SystemExit('The bundle does not match the SHA-256 you were given; nothing was installed.')
+    if bundle_role(args.bundle) != 'observer':
+        # Checked before anything is installed: a writer bundle would put a signing key on disk.
+        raise SystemExit('This is not an observer bundle. tiamos only uses read-only identities; '
+                         'nothing was installed. Ask the hub operator for a tiamos observer bundle.')
     if not (VENV / 'bin/python').is_file():
         print(f'Creating {VENV}')
         venv.EnvBuilder(with_pip=True, clear=False).create(VENV)
@@ -69,9 +88,8 @@ def main():
         raise SystemExit('cpeer init failed; see its message above. Nothing else was changed.')
     with open(config, 'rb') as stream:
         role = tomllib.load(stream).get('role')
-    if role != 'observer':
-        raise SystemExit('This bundle is not an observer identity. tiamos only uses read-only identities; '
-                         f'remove {CONFIG_DIR} and ask the hub operator for an observer bundle.')
+    if role != 'observer':  # defence in depth: the manifest check above already refused writers
+        raise SystemExit(f'Unexpected role in {config}; remove {CONFIG_DIR} and ask for an observer bundle.')
     if args.delete_bundle:
         args.bundle.unlink()
         print('Deleted the bundle.')
