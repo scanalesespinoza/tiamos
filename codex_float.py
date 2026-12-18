@@ -494,13 +494,18 @@ def serve():
 
     from observatory import ObservatoryWindow
     observatory_failures = [0]
+    # Optional, read-only context-peer network: a helper process in tiamos's own
+    # virtual environment; nothing starts unless an observer identity is installed.
+    from peer_network import PeerNetwork
+    peers = PeerNetwork()
+    peers.start()
     observatory = ObservatoryWindow(root, widgets, pending=notices.pending, open_session=open_from_observatory,
                                     acknowledge_session=acknowledge_session, on_visibility=observatory_visibility,
                                     hotkeys=lambda: hotkeys.labels, available=lambda: not last_error,
                                     settings=load_json(STATE / 'observatory.json', {}),
                                     save_settings=lambda data: atomic_json(STATE / 'observatory.json', data),
                                     input_since=lambda: attention.input_since, spotlight=lambda: spotlight.current,
-                                    attend=acknowledge)
+                                    attend=acknowledge, peers=peers)
 
     def show_historical(record):
         from session_history import history_pin
@@ -571,6 +576,7 @@ def serve():
     def quit_all():
         stop.set()
         hotkeys.close()
+        peers.close()
         for ident, entry in widgets.items():
             save_position(ident, entry['window'])
         atomic_json(STATE / 'status.json', {'heartbeat': 0, 'running': False})
@@ -962,6 +968,8 @@ def serve():
                 'sounds': dict(sounds.status(), paused_by_quiet=quiet.get()),
                 'hidden': avatars_hidden,
                 'observatory': observatory.status(),
+                'context_peer': dict(peers.status(), agents=len((peers.snapshot or {}).get('agents') or []),
+                                     messages=len((peers.snapshot or {}).get('messages') or [])),
                 'groups': {'active': list(group_order[0]), 'inactive': list(group_order[1]),
                            'divider': divider.visible()},
                 'spotlight': spotlight.current,
@@ -992,6 +1000,7 @@ def serve():
         stop.set()
         sounds.stop()
         hotkeys.close()
+        peers.close()
         lock.close()
 
 

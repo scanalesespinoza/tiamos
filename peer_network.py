@@ -1,0 +1,333 @@
+"""Optional context-peer network view model (read-only).
+
+tiamos never imports context_peer. When an observer identity is installed, a
+helper (context_peer_bridge.py) runs in tiamos's own virtual environment and
+prints verified snapshots as JSON lines. This module supervises that helper,
+validates every snapshot as untrusted input (types, sizes, characters) and
+derives what the observatory draws: participating agents, an activity feed and
+a per-issue status computed deterministically from protocol messages.
+Without configuration it does nothing at all.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import threading
+import time
+
+HOME = Path.home()
+CONFIG = Path(os.environ.get('TIAMOS_CPEER_CONFIG') or HOME / '.config/tiamos/context-peer/config.toml')
+PYTHON = Path(os.environ.get('TIAMOS_CPEER_PYTHON') or HOME / '.local/share/tiamos/context-peer/venv/bin/python')
+BRIDGE = Path(__file__).resolve().parent / 'context_peer_bridge.py'
+MAX_LINE = 4 * 1024 * 1024
+STALE_AFTER = 90
+PRESENCE_TTL = 15 * 60
+STATES = ('working', 'waiting-review', 'blocked', 'idle')
+MESSAGE_TYPES = ('claim', 'release', 'handoff-ready', 'review-request', 'review-result', 'question',
+                 'answer', 'blocked', 'ack', 'note')
+VERDICTS = ('approve', 'changes-requested', 'comment')
+# Control characters, ANSI/bidi overrides and line separators never reach Tk.
+UNSAFE = re.compile('[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029]')
+TOKEN = re.compile(r'^[\w.:@*-]{1,120}$')
+
+
+def text(value, limit, multiline=False):
+    """Plain, bounded, inert text from an untrusted value (defence in depth)."""
+    value = UNSAFE.sub('\ufffd', str(value or ''))
+    if not multiline:
+        value = ' '.join(value.split())
+    return value if len(value) <= limit else value[:limit - 1] + '…'
+
+
+def token(value, fallback=''):
+    """An identifier only when it already is a well-formed string (never coerced)."""
+    return value if isinstance(value, str) and TOKEN.match(value) else fallback
+
+
+def parse_ts(value):
+    try:
+        stamp = dt.datetime.fromisoformat(str(value).replace('Z', '+00:00'))
+    except (TypeError, ValueError):
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=dt.timezone.utc)
+    return stamp.timestamp()
+
+
+def validate(raw, now=None):
+    """A clean snapshot from one helper line, or None when it is not acceptable."""
+    now = time.time() if now is None else now
+    if not isinstance(raw, dict) or raw.get('v') != 1 or raw.get('status') not in ('ok', 'error'):
+        return None
+    if raw['status'] == 'error':
+        return {'status': 'error', 'error': text(raw.get('error'), 120), 'received': now}
+    def items(key, kind):
+        value = raw.get(key)
+        return value if isinstance(value, kind) else kind()
+    presence = []
+    for entry in items('presence', list):
+        if not isinstance(entry, dict) or not token(entry.get('agent')):
+            continue
+        status = entry.get('status') if entry.get('status') in STATES else 'idle'
+        presence.append({'agent': token(entry['agent']), 'status': status,
+                         'project': token(entry.get('project')), 'note': text(entry.get('note'), 200),
+                         'at': parse_ts(entry.get('ts'))})
+    messages = []
+    for item in items('messages', list)[-400:]:
+        if not isinstance(item, dict) or item.get('type') not in MESSAGE_TYPES or not token(item.get('from')):
+            continue
+        refs = item.get('refs') if isinstance(item.get('refs'), list) else []
+        refs = [text(ref, 300) for ref in refs[:8] if isinstance(ref, str)]
+        verdict = item.get('verdict') if item.get('verdict') in VERDICTS else None
+        seq = item['seq'] if isinstance(item.get('seq'), int) and not isinstance(item.get('seq'), bool) else 0
+        messages.append({'id': token(item.get('id')) or f'seq-{seq}-{len(messages)}', 'at': parse_ts(item.get('ts')),
+                         'seq': seq,
+                         'from': token(item['from']), 'to': token(item.get('to'), '*'),
+                         'project': token(item.get('project')), 'thread': token(item.get('thread')),
+                         'type': item['type'], 'body': text(item.get('body'), 600, multiline=True),
+                         'refs': refs, 'reply_to': token(item.get('reply_to')) or None, 'verdict': verdict})
+    messages.sort(key=lambda m: (m['at'] or 0, m['seq']))
+    handoffs = {token(p): text(h.get('key'), 200) for p, h in items('handoffs', dict).items()
+                if token(p) and isinstance(h, dict)}
+    decisions = {}
+    for project, entries in items('decisions', dict).items():
+        if token(project) and isinstance(entries, list):
+            decisions[token(project)] = [{k: text(v, 400 if k == 'text' else 120, k == 'text')
+                                          for k, v in entry.items() if isinstance(v, str) and token(k)}
+                                         for entry in entries[-20:] if isinstance(entry, dict)]
+    return {'status': 'ok', 'received': now, 'identity': token(raw.get('identity'), '?'),
+            'role': token(raw.get('role'), '?'), 'agents': [token(a) for a in items('agents', list) if token(a)][:64],
+            'presence': presence, 'messages': messages, 'handoffs': handoffs, 'decisions': decisions,
+            'threads': raw['threads'] if isinstance(raw.get('threads'), int) and not isinstance(raw.get('threads'), bool) else 0,
+            'rejected': rejected_count(raw.get('rejected'))}
+
+
+def rejected_count(summary):
+    """How many items failed verification, from the library's summary line."""
+    found = re.search(r'(\d+)', str(summary or ''))
+    return int(found.group(1)) if found else 0
+
+
+def agents_view(snapshot, now=None):
+    """Every participating agent: fresh presence first, otherwise its last verified message."""
+    now = time.time() if now is None else now
+    if not snapshot or snapshot.get('status') != 'ok':
+        return []
+    names = set(snapshot['agents']) | {p['agent'] for p in snapshot['presence']} | \
+        {m['from'] for m in snapshot['messages']}
+    names.discard(snapshot.get('identity'))
+    presence = {p['agent']: p for p in snapshot['presence']}
+    last = {}
+    for message in snapshot['messages']:
+        last[message['from']] = message
+    agents = []
+    for name in names:
+        entry, message = presence.get(name), last.get(name)
+        fresh = entry and entry['at'] and now - entry['at'] <= PRESENCE_TTL
+        # Without fresh presence, a recent verified message still proves activity.
+        recent = message and message['at'] and now - message['at'] <= PRESENCE_TTL
+        state = entry['status'] if fresh else 'messaging' if recent else 'offline' if message or entry else 'unknown'
+        agents.append({'agent': name, 'human': name == 'human', 'state': state,
+                       'project': (entry or {}).get('project') or (message or {}).get('project', ''),
+                       'note': entry['note'] if fresh else '',
+                       'presence_at': entry['at'] if entry else None,
+                       'last_message': message, 'last_at': max(filter(None, [(entry or {}).get('at'),
+                                                                          (message or {}).get('at')]), default=None)})
+    order = {'working': 0, 'waiting-review': 1, 'blocked': 2, 'messaging': 3, 'idle': 4, 'offline': 5, 'unknown': 6}
+    return sorted(agents, key=lambda a: (a['human'], order[a['state']], -(a['last_at'] or 0), a['agent']))
+
+
+ISSUE_THREAD = re.compile(r'^(?P<prefix>[\w-]+?)-(?P<number>\d{1,7})$')
+PULL = re.compile(r'https://github\.com/[\w.-]+/[\w.-]+/pull/\d+')
+
+
+def issue_status(messages):
+    """Per-issue state from protocol messages only (claim, review, release, ...), oldest first.
+
+    Deterministic and advisory: GitHub remains the source of truth for
+    ownership, review and merge state.
+    """
+    threads = {}
+    for message in messages:
+        if ISSUE_THREAD.match(message['thread'] or ''):
+            threads.setdefault((message['project'], message['thread']), []).append(message)
+    issues = {}
+    for (project, thread), items in threads.items():
+        prefix = ISSUE_THREAD.match(thread)['prefix']
+        # An issue thread is <project>-<N>, or <repo>-<N> whose refs point at that repository;
+        # "contributor-batch-1406" and similar names are not issues.
+        if prefix != project and not any(f'/{prefix}/' in ref for m in items for ref in m['refs']):
+            continue
+        for message in items:
+            _apply(issues, message)
+    return sorted(issues.values(), key=lambda i: -(i['updated'] or 0))
+
+
+def _apply(issues, message):
+    match = ISSUE_THREAD.match(message['thread'])
+    issue = issues.setdefault((message['project'], message['thread']), {
+        'project': message['project'], 'thread': message['thread'], 'number': int(match['number']),
+        'state': 'abierto', 'owner': '', 'reviewer': '', 'pull': '', 'verdict': '', 'updated': None,
+        'blocked_by': '', 'pending_question': False, 'messages': 0})
+    kind, sender = message['type'], message['from']
+    issue['messages'] += 1
+    issue['updated'] = message['at'] or issue['updated']
+    pull = next((m.group(0) for ref in message['refs'] for m in [PULL.search(ref)] if m), '')
+    if pull:
+        issue['pull'] = pull
+    if kind == 'claim':
+        issue.update(state='reclamado', owner=sender, blocked_by='')
+    elif kind == 'release':
+        issue.update(state='liberado', owner='', reviewer='', blocked_by='')
+    elif kind == 'review-request':
+        issue.update(state='en revisión', reviewer=message['to'] if message['to'] != '*' else '', verdict='')
+    elif kind == 'review-result':
+        issue.update(state='revisado', verdict=message['verdict'] or 'resultado recibido')
+    elif kind == 'blocked':
+        issue.update(state='bloqueado', blocked_by=sender)
+    elif kind == 'handoff-ready':
+        issue['state'] = 'handoff listo' if issue['state'] != 'liberado' else issue['state']
+    if kind == 'question':
+        issue['pending_question'] = True
+    elif kind == 'answer':
+        issue['pending_question'] = False
+
+
+def ago(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return 'hace instantes'
+    if seconds < 3600:
+        return f'hace {seconds // 60} min'
+    if seconds < 86400:
+        return f'hace {seconds // 3600} h'
+    return f'hace {seconds // 86400} d'
+
+
+# Only what the helper needs: never the desktop's tokens or agent sockets.
+ENV_ALLOW = ('HOME', 'PATH', 'LANG', 'LANGUAGE', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'TMPDIR')
+
+
+class PeerNetwork:
+    """Supervise the read-only helper: restart it with backoff; never block the UI thread."""
+
+    def __init__(self, config=CONFIG, python=PYTHON, bridge=BRIDGE, backoff=5.0):
+        self.config, self.python, self.bridge = Path(config), Path(python), Path(bridge)
+        self.initial_backoff = backoff
+        self.process = None
+        self.snapshot = None
+        self.last_ok = None
+        self.error = None
+        self.version = 0
+        self.lock = threading.Lock()
+        self.closed = threading.Event()
+        self.supervisor = None
+        self.restarts = 0
+
+    def configured(self):
+        return self.config.is_file() and self.python.is_file() and self.bridge.is_file()
+
+    def environment(self):
+        env = {key: value for key, value in os.environ.items() if key in ENV_ALLOW or key.startswith('LC_')}
+        env.update(CPEER_CONFIG=str(self.config), CPEER_STATE_DIR=str(self.config.parent / 'state'))
+        return env
+
+    def start(self):
+        if self.supervisor or not self.configured():
+            return False
+        self.supervisor = threading.Thread(target=self._supervise, daemon=True)
+        self.supervisor.start()
+        return True
+
+    def _supervise(self):
+        backoff = self.initial_backoff
+        while not self.closed.is_set():
+            try:
+                process = subprocess.Popen([str(self.python), '-I', str(self.bridge)], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                           env=self.environment(), start_new_session=True)
+            except OSError as error:
+                with self.lock:
+                    self.error = type(error).__name__
+                    self.version += 1
+            else:
+                with self.lock:
+                    self.process = process
+                if self._read(process):
+                    backoff = self.initial_backoff  # it delivered data: the next failure retries quickly
+                self._stop(process)
+            if self.closed.wait(backoff):
+                break
+            self.restarts += 1
+            backoff = min(120.0, backoff * 2)
+
+    def _read(self, process):
+        delivered = False
+        stream = process.stdout
+        while True:
+            try:
+                line = stream.readline(MAX_LINE + 1)
+            except (OSError, ValueError):  # closed by close() while reading
+                break
+            if not line:
+                break
+            if len(line) > MAX_LINE:
+                continue
+            try:
+                snapshot = validate(json.loads(line))
+            except Exception:  # noqa: BLE001 - any malformed line is skipped, the reader lives on
+                continue
+            if snapshot is None:
+                continue
+            with self.lock:
+                if snapshot['status'] == 'ok':
+                    self.last_ok, self.snapshot, self.error = snapshot['received'], snapshot, None
+                    delivered = True
+                else:
+                    self.error = snapshot['error']
+                self.version += 1
+        return delivered
+
+    def status(self, now=None):
+        now = time.time() if now is None else now
+        if not self.configured():
+            return {'state': 'disabled', 'text': 'context-peer no configurado'}
+        with self.lock:
+            snapshot, last_ok, error = self.snapshot, self.last_ok, self.error
+        if error and not snapshot:
+            return {'state': 'error', 'text': f'Sin conexión con el hub ({error}); reintentando'}
+        if not snapshot:
+            return {'state': 'connecting', 'text': 'Conectando con el hub de context-peer…'}
+        age = now - last_ok
+        if age > STALE_AFTER or error:
+            return {'state': 'stale', 'text': f'Datos de context-peer sin actualizar ({ago(age)})'}
+        return {'state': 'ok', 'text': f"Conectado como {snapshot['identity']} ({snapshot['role']}) · "
+                                       f"{len(snapshot['messages'])} mensajes verificados · {ago(age)}"}
+
+    @staticmethod
+    def _stop(process):
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+        try:
+            process.stdout.close()
+        except (OSError, ValueError):
+            pass
+
+    def close(self):
+        self.closed.set()
+        with self.lock:
+            process, self.process = self.process, None
+        if process:
+            self._stop(process)
+        if self.supervisor:
+            self.supervisor.join(timeout=5)

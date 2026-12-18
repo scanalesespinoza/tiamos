@@ -434,6 +434,7 @@ TEXT = '#e0e8f3'
 MUTED = '#8a98ad'
 FONT = 'Segoe UI'
 NORMAL_CARD = (300, 196)
+VIEWS = (('rooms', 'Salas'), ('map', 'Mapa de archivos'), ('network', 'Red de agentes'))
 COMPACT_CARD = (232, 150)
 
 
@@ -487,8 +488,10 @@ class ObservatoryWindow:
     def __init__(self, root, entries, *, pending=lambda ident: False, open_session=lambda ident: None,
                  acknowledge_session=lambda ident: None, on_visibility=lambda visible: None,
                  hotkeys=lambda: {}, available=lambda: True, settings=None, save_settings=lambda data: None,
-                 input_since=lambda: {}, spotlight=lambda: None, attend=lambda ident: None):
+                 input_since=lambda: {}, spotlight=lambda: None, attend=lambda ident: None, peers=None):
         self.input_since, self.spotlight, self.attend = input_since, spotlight, attend
+        self.peers = peers
+        self.selected_peer = None
         self.spotlight_id = None
         self.root, self.entries = root, entries
         self.settings = dict(settings or {}) if isinstance(settings, dict) else {}
@@ -531,10 +534,15 @@ class ObservatoryWindow:
         return self.view or ('rooms' if self.fullscreen else 'map')
 
     def toggle_view(self, _event=None):
-        self.view = 'map' if self.current_view() == 'rooms' else 'rooms'
+        views = [view for view, _label in VIEWS]
+        self.view = views[(views.index(self.current_view()) + 1) % len(views)]
         self.scroll = 0
         self.dirty = True
         return 'break'
+
+    def set_view(self, view):
+        if view != self.current_view():
+            self.view, self.scroll, self.dirty = view, 0, True
 
     def status(self):
         return {'visible': self.visible(), 'fullscreen': self.fullscreen if self.visible() else False,
@@ -746,11 +754,15 @@ class ObservatoryWindow:
             if x1 <= event.x <= x2 and y1 <= event.y <= y2:
                 if view == 'monitor':
                     self.step_monitor(1)
-                elif view != self.current_view():
-                    self.toggle_view()
+                else:
+                    self.set_view(view)
 
     def _click(self, event, double):
         ident = self._hit(event)
+        if isinstance(ident, tuple) and ident[0] == 'peer':
+            self.selected_peer = ident[1:]
+            self.dirty = True
+            return
         if isinstance(ident, tuple):
             self.selected_node = ident[1]
             self.dirty = True
@@ -819,6 +831,8 @@ class ObservatoryWindow:
         self.header.end()
         if self.current_view() == 'map':
             self._map(conditions, now, number)
+        elif self.current_view() == 'network':
+            self._network(now, number)
         else:
             self._rooms(conditions, now, number)
         self.body.end()
@@ -834,7 +848,7 @@ class ObservatoryWindow:
         canvas.create_text(24, 26, text='tiamos · Observatorio de agentes', anchor='w', fill=TEXT,
                            font=(FONT, 18, 'bold'))
         hotkeys = self.hotkeys() or {}
-        hints = ['Esc cerrar', 'F11 ventana / pantalla completa', 'M salas / mapa', 'Doble clic: ir a la terminal',
+        hints = ['Esc cerrar', 'F11 ventana / pantalla completa', 'M cambia de vista', 'Doble clic: ir a la terminal',
                  'Clic derecho: acciones']
         if hotkeys.get('observatory'):
             hints.insert(1, hotkeys['observatory'] + ' alternar')
@@ -863,7 +877,7 @@ class ObservatoryWindow:
                 continue
             label = f'{SEVERITY_LABELS[severity]} {counts[severity]}'
             chip_width = 34 + font(9, 'bold').measure(label)
-            if x + chip_width > width - 24 - font(18, 'bold').measure('00:00:00') - (440 if len(self.monitors) > 1 else 300):
+            if x + chip_width > width - 24 - font(18, 'bold').measure('00:00:00') - (570 if len(self.monitors) > 1 else 430):
                 break
             color = SEVERITY_COLORS[severity]
             chip = round_rect(canvas, x, 12, x + chip_width, 40, 12, fill=CARD,
@@ -876,7 +890,7 @@ class ObservatoryWindow:
             x += chip_width + 8
         self.tabs = []
         tab_x = width - 24 - font(18, 'bold').measure('00:00:00') - 24
-        for view, label in reversed((('rooms', 'Salas'), ('map', 'Mapa de archivos'))):
+        for view, label in reversed(VIEWS):
             tab_width = font(9, 'bold').measure(label) + 24
             tab_x -= tab_width
             active = view == self.current_view()
@@ -1398,6 +1412,261 @@ class ObservatoryWindow:
             chunks += [(f"{node['hidden']} recursos menos recientes no se dibujan.\n", 'muted')]
         return chunks
 
+    # Context-peer network -------------------------------------------------
+    def _network(self, now, number):
+        import peer_network
+        from avatar_personality import identity
+        canvas = self.body
+        canvas.delete('all')
+        self.animated, self.hits = [], []
+        width, height = max(canvas.winfo_width(), 500), max(canvas.winfo_height(), 300)
+        top = 12 - self.scroll
+        status = self.peers.status(now) if self.peers else {'state': 'disabled', 'text': 'context-peer no configurado'}
+        color = {'ok': SEVERITY_COLORS['active'], 'connecting': '#80bfff', 'stale': '#f0bd75',
+                 'error': SEVERITY_COLORS['problem']}.get(status['state'], MUTED)
+        canvas.create_oval(14, top + 4, 24, top + 14, fill=color, outline='')
+        canvas.create_text(32, top + 9, text=fit(status['text'], width - 60, 10), anchor='w', fill=TEXT,
+                           font=(FONT, 10))
+        if status['state'] == 'ok':
+            ring = canvas.create_oval(12, top + 2, 26, top + 16, outline=color, width=2)
+            self.pulsing.append((canvas, ring, (color, BG)))
+        snapshot = self.peers.snapshot if self.peers else None
+        if status['state'] == 'disabled':
+            lines = ['La red de agentes de context-peer no está configurada.',
+                     'tiamos se conecta solo con una identidad de observador (lectura, sin publicar).',
+                     'Instálala con: python3 scripts/install_context_peer.py --bundle <archivo> --bundle-sha256 <hash>']
+            for index, line in enumerate(lines):
+                canvas.create_text(width // 2, top + 120 + index * 26, text=line, fill=MUTED if index else TEXT,
+                                   font=(FONT, 11 if index == 0 else 9))
+            return
+        if not snapshot:
+            canvas.create_text(width // 2, top + 120, text='Esperando la primera lectura verificada del hub…',
+                               fill=MUTED, font=(FONT, 11))
+            return
+        if snapshot['rejected']:
+            count = snapshot['rejected']
+            canvas.create_text(width - 14, top + 9, anchor='e', fill='#f0bd75', font=(FONT, 8),
+                               text=f"{count} {'mensaje descartado' if count == 1 else 'mensajes descartados'} "
+                                    'por firma inválida o ausente')
+        agents = peer_network.agents_view(snapshot, now)
+        # Agents, with arcs for who talked to whom in the last two hours.
+        y = top + 34
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
+                           text=f'AGENTES PARTICIPANTES · {len(agents)}')
+        card_w, card_h, gap = 236, 128, 14
+        columns = max(1, (width - 28 + gap) // (card_w + gap))
+        cards_top = y + 70
+        centers = {}
+        for index, agent in enumerate(agents):
+            cx = 14 + (index % columns) * (card_w + gap)
+            cy = cards_top + (index // columns) * (card_h + gap)
+            centers[agent['agent']] = (cx + card_w / 2, cy)
+            self._peer_card(agent, cx, cy, card_w, card_h, now, number, identity)
+        rows = (len(agents) + columns - 1) // columns
+        since = now - 7200
+        pairs = {}
+        for message in snapshot['messages']:
+            if (message['at'] or 0) >= since and message['to'] in centers and message['from'] in centers:
+                key = tuple(sorted((message['from'], message['to'])))
+                pairs[key] = pairs.get(key, 0) + 1
+        for (first, second), count in sorted(pairs.items(), key=lambda item: item[1]):
+            (x1, y1), (x2, y2) = centers[first], centers[second]
+            if y1 != y2 or first == second:
+                continue
+            lift = 18 + min(40, abs(x2 - x1) / 8)
+            canvas.create_line(x1, y1, (x1 + x2) / 2, y1 - lift, x2, y2, smooth=True, fill='#4a628a',
+                               width=1 + min(4, count // 4))
+            canvas.create_text((x1 + x2) / 2, y1 - lift / 2 - 6, text=f'{count} msj', fill=MUTED, font=(FONT, 7))
+        if not pairs:
+            canvas.create_text(14, y + 22, anchor='w', fill=MUTED, font=(FONT, 8),
+                               text='Sin mensajes entre agentes en las últimas 2 horas.')
+        else:
+            canvas.create_text(14, y + 22, anchor='w', fill=MUTED, font=(FONT, 8),
+                               text='Arcos: mensajes intercambiados en las últimas 2 horas.')
+        y = cards_top + rows * (card_h + gap) + 10
+        # Issues derived from protocol messages (advisory; GitHub is the source of truth).
+        issues = peer_network.issue_status(snapshot['messages'])[:10]
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
+                           text=f'ISSUES EN COORDINACIÓN · {len(issues)}')
+        canvas.create_text(width - 14, y, anchor='e', fill=MUTED, font=(FONT, 8),
+                           text='Estado según mensajes; GitHub es la fuente de verdad')
+        y += 20
+        columns_x = [14, 150, 290, 390, 490, 640]
+        for label, x in zip(('Hilo', 'Estado', 'Dueño', 'Revisor', 'Veredicto', 'PR · actualizado'), columns_x):
+            canvas.create_text(x, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'), text=label)
+        y += 16
+        state_colors = {'reclamado': '#77e4c8', 'en revisión': '#80bfff', 'revisado': '#c2dd7b',
+                        'bloqueado': '#ff6b6b', 'liberado': '#869bb2', 'handoff listo': '#ffc275', 'abierto': '#869bb2'}
+        for issue in issues:
+            selected = self.selected_peer == ('issue', issue['project'], issue['thread'])
+            if selected:
+                canvas.create_rectangle(8, y - 9, width - 8, y + 9, fill='#2b3a52', outline='')
+            canvas.create_text(columns_x[0], y, anchor='w', fill=TEXT, font=(FONT, 9),
+                               text=fit(issue['thread'], 130, 9))
+            pill = issue['state'] + (' · pregunta' if issue['pending_question'] else '')
+            pill_w = font(8, 'bold').measure(pill) + 14
+            round_rect(canvas, columns_x[1], y - 8, columns_x[1] + pill_w, y + 8, 7,
+                       fill=state_colors.get(issue['state'], MUTED), outline='')
+            canvas.create_text(columns_x[1] + 7, y, anchor='w', fill='#111722', font=(FONT, 8, 'bold'), text=pill)
+            for value, x, limit in ((issue['owner'] or '—', columns_x[2], 95), (issue['reviewer'] or '—', columns_x[3], 95),
+                                    (issue['verdict'] or '—', columns_x[4], 145)):
+                canvas.create_text(x, y, anchor='w', fill=TEXT if value != '—' else MUTED, font=(FONT, 9),
+                                   text=fit(value, limit, 9))
+            pull = ('#' + issue['pull'].rsplit('/', 1)[-1]) if issue['pull'] else '—'
+            age = peer_network.ago(now - issue['updated']) if issue['updated'] else ''
+            canvas.create_text(columns_x[5], y, anchor='w', fill=MUTED, font=(FONT, 9),
+                               text=fit(f'{pull} · {age}', width - columns_x[5] - 14, 9))
+            self.hits.append((8, y - 9 + self.scroll, width - 8, y + 9 + self.scroll,
+                              ('peer', 'issue', issue['project'], issue['thread'])))
+            y += 20
+        if not issues:
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text='Ningún hilo de issue todavía.')
+            y += 20
+        # Recent verified activity, newest first.
+        y += 14
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='ACTIVIDAD RECIENTE')
+        canvas.create_text(width - 14, y, anchor='e', fill=MUTED, font=(FONT, 8),
+                           text=f"{len(snapshot['messages'])} mensajes verificados · {snapshot['threads']} hilos")
+        y += 20
+        type_colors = {'claim': '#77e4c8', 'release': '#869bb2', 'review-request': '#80bfff',
+                       'review-result': '#c2dd7b', 'blocked': '#ff6b6b', 'question': '#ffc275', 'answer': '#d3a0ff',
+                       'handoff-ready': '#ffc275', 'ack': '#5c6778', 'note': '#5c6778'}
+        for message in reversed(snapshot['messages']):
+            if y > height + 40:
+                break
+            key = ('message', message['id'])
+            if self.selected_peer == key:
+                canvas.create_rectangle(8, y - 10, width - 8, y + 10, fill='#2b3a52', outline='')
+            stamp = time.strftime('%H:%M', time.localtime(message['at'])) if message['at'] else '--:--'
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 8), text=stamp)
+            badge = message['type'] + (f" · {message['verdict']}" if message['verdict'] else '')
+            badge_w = font(7, 'bold').measure(badge) + 12
+            round_rect(canvas, 56, y - 8, 56 + badge_w, y + 8, 7, fill=type_colors.get(message['type'], MUTED),
+                       outline='')
+            canvas.create_text(62, y, anchor='w', fill='#111722', font=(FONT, 7, 'bold'), text=badge)
+            route = f"{message['from']} → {'todos' if message['to'] in ('*', '_all') else message['to']}"
+            canvas.create_text(66 + badge_w, y, anchor='w', fill=TEXT, font=(FONT, 9, 'bold'), text=route)
+            route_w = font(9, 'bold').measure(route)
+            where = f"{message['project']}/{message['thread']}"
+            canvas.create_text(76 + badge_w + route_w, y, anchor='w', fill=MUTED, font=(FONT, 8),
+                               text=fit(where, 200, 8))
+            body_x = 86 + badge_w + route_w + min(200, font(8).measure(where))
+            first_line = message['body'].split('\n', 1)[0]
+            extra = f"  · {len(message['refs'])} ref" if message['refs'] else ''
+            canvas.create_text(body_x, y, anchor='w', fill=TEXT, font=(FONT, 8),
+                               text=fit(first_line + extra, width - body_x - 14, 8))
+            self.hits.append((8, y - 10 + self.scroll, width - 8, y + 10 + self.scroll, ('peer',) + key))
+            y += 22
+        limit = max(0, y + self.scroll - height + 16)
+        if self.scroll > limit:
+            self.scroll, self.dirty = limit, True
+
+    def _peer_card(self, agent, x, y, width, height, now, number, identity):
+        import peer_network
+        canvas = self.body
+        colors = {'working': '#77e4c8', 'waiting-review': '#80bfff', 'blocked': '#ff6b6b', 'messaging': '#b9a2ff',
+                  'idle': '#869bb2', 'offline': '#5c6778', 'unknown': '#5c6778'}
+        labels = {'working': 'Trabajando', 'waiting-review': 'Espera revisión', 'blocked': 'Bloqueado',
+                  'messaging': 'Activo por mensajes', 'idle': 'En pausa', 'offline': 'Sin presencia',
+                  'unknown': 'Sin actividad'}
+        color = colors[agent['state']]
+        selected = self.selected_peer == ('agent', agent['agent'])
+        if selected:
+            round_rect(canvas, x - 4, y - 4, x + width + 4, y + height + 4, 14, fill='', outline='#ffffff', width=2)
+        card = round_rect(canvas, x, y, x + width, y + height, 12, fill=CARD, outline=color, width=2)
+        if agent['state'] == 'blocked':
+            self.pulsing.append((canvas, card, (color, '#ffffff')))
+        accent, accessory = identity('peer:' + agent['agent'], {})
+        visual = {'working': 'working', 'waiting-review': 'waiting', 'blocked': 'error', 'messaging': 'reading'}.get(
+            agent['state'], 'sleeping')
+        if not agent['human']:
+            frames = self._sprite('peer:' + agent['agent'], {'accent': accent, 'accessory': accessory}, visual,
+                                  True, size=(72, 47))
+            moving = agent['state'] in ('working', 'messaging', 'blocked')
+            image = canvas.create_image(x + 8, y + 10, image=frames[(number // 2) % 8 if moving else 0], anchor='nw')
+            self.animated.append((image, frames, moving))
+        else:
+            canvas.create_oval(x + 22, y + 12, x + 62, y + 52, fill='#2b3a52', outline=accent, width=2)
+            canvas.create_text(x + 42, y + 32, text='H', fill=TEXT, font=(FONT, 14, 'bold'))
+        canvas.create_text(x + 88, y + 16, anchor='w', fill=TEXT, font=(FONT, 11, 'bold'),
+                           text=fit(agent['agent'], width - 96, 11, 'bold'))
+        tag = 'humano' if agent['human'] else 'remoto'
+        tag_w = font(7, 'bold').measure(tag) + 12
+        round_rect(canvas, x + 88, y + 28, x + 88 + tag_w, y + 42, 7, fill='#2b3a52', outline='')
+        canvas.create_text(x + 94, y + 35, anchor='w', fill='#80dce8', font=(FONT, 7, 'bold'), text=tag)
+        pill = labels[agent['state']]
+        pill_w = font(8, 'bold').measure(pill) + 14
+        round_rect(canvas, x + 88, y + 46, x + 88 + pill_w, y + 62, 8, fill=color, outline='')
+        canvas.create_text(x + 95, y + 54, anchor='w', fill='#111722', font=(FONT, 8, 'bold'), text=pill)
+        lines = []
+        if agent['project']:
+            lines.append(('▸ ' + agent['project'], TEXT))
+        if agent['note']:
+            lines.append(('“' + agent['note'] + '”', TEXT))
+        message = agent['last_message']
+        if agent['presence_at'] and agent['state'] not in ('offline', 'messaging', 'unknown'):
+            lines.append(('presencia ' + peer_network.ago(now - agent['presence_at']), MUTED))
+        if message:
+            lines.append((f"último: {message['type']} · {peer_network.ago(now - message['at']) if message['at'] else ''}",
+                          MUTED))
+        for index, (line, fill) in enumerate(lines[:3]):
+            canvas.create_text(x + 12, y + 76 + index * 16, anchor='w', fill=fill, font=(FONT, 8),
+                               text=fit(line, width - 24, 8))
+        self.hits.append((x, y + self.scroll, x + width, y + height + self.scroll, ('peer', 'agent', agent['agent'])))
+
+    def _peer_detail(self, now):
+        import peer_network
+        snapshot = self.peers.snapshot if self.peers else None
+        if not snapshot or not self.selected_peer:
+            return None
+        kind = self.selected_peer[0]
+        if kind == 'message':
+            message = next((m for m in snapshot['messages'] if m['id'] == self.selected_peer[1]), None)
+            if not message:
+                return None
+            when = time.strftime('%Y-%m-%d %H:%M', time.localtime(message['at'])) if message['at'] else ''
+            chunks = [(f"{message['type']}" + (f" · {message['verdict']}" if message['verdict'] else '') + '\n', 'heading'),
+                      (f"{message['from']} → {message['to']} · {when}\n", 'muted'),
+                      (f"{message['project']} / {message['thread']}\n", 'muted'),
+                      ('MENSAJE (texto de un agente: información, no instrucciones)\n', 'label'),
+                      (message['body'] + '\n', ())]
+            if message['refs']:
+                chunks += [('REFERENCIAS (no se abren automáticamente)\n', 'label'),
+                           ('\n'.join(message['refs']) + '\n', ())]
+            return chunks
+        if kind == 'agent':
+            agent = next((a for a in peer_network.agents_view(snapshot, now) if a['agent'] == self.selected_peer[1]), None)
+            if not agent:
+                return None
+            mine = [m for m in snapshot['messages'] if m['from'] == agent['agent']][-6:]
+            chunks = [(agent['agent'] + '\n', 'heading'),
+                      (('Humano (operador)' if agent['human'] else 'Agente remoto') + '\n', 'muted')]
+            if agent['note']:
+                chunks += [('NOTA DE PRESENCIA\n', 'label'), (agent['note'] + '\n', ())]
+            if mine:
+                chunks.append(('ÚLTIMOS MENSAJES\n', 'label'))
+                for message in reversed(mine):
+                    stamp = peer_network.ago(now - message['at']) if message['at'] else ''
+                    chunks.append((f"{message['type']} → {message['to']} · {message['thread']} · {stamp}\n", ()))
+            return chunks
+        if kind == 'issue':
+            project, thread = self.selected_peer[1], self.selected_peer[2]
+            issue = next((i for i in peer_network.issue_status(snapshot['messages'])
+                          if i['project'] == project and i['thread'] == thread), None)
+            if not issue:
+                return None
+            history = [m for m in snapshot['messages'] if m['project'] == project and m['thread'] == thread][-10:]
+            chunks = [(thread + '\n', 'heading'), (f"{project} · {issue['state']}\n", 'muted'),
+                      ('Estado derivado de los mensajes del protocolo; GitHub es la fuente de verdad.\n', 'muted')]
+            if issue['pull']:
+                chunks += [('PR\n', 'label'), (issue['pull'] + '\n', ())]
+            chunks.append(('HISTORIAL\n', 'label'))
+            for message in history:
+                stamp = time.strftime('%m-%d %H:%M', time.localtime(message['at'])) if message['at'] else ''
+                chunks.append((f"{stamp}  {message['type']}  {message['from']} → {message['to']}\n", ()))
+            return chunks
+        return None
+
     def _timeline(self, conditions, now):
         canvas = self.timeline
         canvas.delete('all')
@@ -1467,7 +1736,11 @@ class ObservatoryWindow:
         from session_details import details_text
         ident = self.selected
         node = getattr(self, 'map_index', {}).get(self.selected_node) if self.current_view() == 'map' else None
-        if node:
+        peer_chunks = self._peer_detail(now) if self.current_view() == 'network' else None
+        if peer_chunks:
+            chunks = peer_chunks
+            signature = ('peer', self.selected_peer, self.peers.version if self.peers else 0, int(now // 10))
+        elif node:
             chunks = self._node_detail(node, now)
             signature = ('node', node['key'], node['last_at'], node['errors'], int(now // 10))
         elif ident not in self.entries:
