@@ -1942,22 +1942,39 @@ class ObservatoryWindow:
         check = factory_metrics.gate(days, wip_text)
         def number(value, digits=0):
             return '—' if value is None else f'{value:.{digits}f}'
+
+        def first_pass(counts):  # "passed/total", or a dash for no data (never zero)
+            return '—' if counts is None else f'{counts[0]}/{counts[1]}'
         chips = [
             ('Rendimiento ↑ vs día anterior', check['throughput']),
             (f"Carga {number(check['load_pct'])} %" + (f" < {number(check['load_limit'])} %" if check['load_limit'] is not None else ''),
              check['load']),
             (f"RAM libre {number(check['mem_gib'], 1)} GiB" + (f" ≥ {number(check['memory_floor'], 0 if float(check['memory_floor']).is_integer() else 1)}" if check['memory_floor'] is not None else ''),
              check['memory']),
-            ('Auditoría/CI a la primera: sin dato', None),
         ]
+        status = check['first_pass']['status']
+        for kind, label in (('audit', 'Auditoría a la primera'), ('ci', 'CI a la primera')):
+            item = check['first_pass'][kind]
+            if item['items'] == 0:
+                chips.append((f'{label}: 0 elementos', None))
+            elif item['rate'] is None:
+                chips.append((f'{label}: sin dato', None))
+            elif status == 'forming':
+                chips.append((f"{label} {number(item['rate'])} % · base en curso", None))
+            elif status == 'incomplete':
+                chips.append((f"{label} {number(item['rate'])} % · base incompleta", None))
+            else:
+                base = f" ≥ base {number(item['baseline'])} %" if item['baseline'] is not None else ' · sin base'
+                chips.append((f"{label} {number(item['rate'])} %{base}", item['ok']))
         canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'),
                            text=f"PUERTA A LA SIGUIENTE ETAPA · {check['day']}")
         x, y = 14, y + 20
         for label, passed in chips:
             mark = '✓ ' if passed else '✗ ' if passed is False else '· '
             color = '#77e4c8' if passed else '#ff6b6b' if passed is False else MUTED
+            label = fit(label, width - 60, 8, 'bold')
             text_w = font(8, 'bold').measure(mark + label) + 16
-            if x + text_w > width - 14:
+            if x > 14 and x + text_w > width - 14:
                 x, y = 14, y + 24
             round_rect(canvas, x, y - 9, x + text_w, y + 9, 8, fill=PANEL, outline=color, width=1)
             canvas.create_text(x + 8, y, anchor='w', fill=color, font=(FONT, 8, 'bold'), text=mark + label)
@@ -1967,7 +1984,8 @@ class ObservatoryWindow:
         rows = [factory_metrics.summarize(day) for day in days][::-1][:7]
         top = max([row['merged'] for row in rows] + [1])
         columns = [('Día', 14), ('Fusionados (fábrica)', 110), ('Contribuidores', 330), ('Lead mediana / p90 máx.', 440),
-                   ('Issues abiertos / cerrados', 590), ('Carga', 760), ('RAM libre', 830)]
+                   ('Issues abiertos / cerrados', 590), ('Carga', 760), ('RAM libre', 830),
+                   ('1ª: aud. / CI', 920)]
         for index, (title, cx) in enumerate(columns):
             if cx < width - 60:
                 room = (columns[index + 1][1] if index + 1 < len(columns) else width) - cx - 8
@@ -1983,7 +2001,8 @@ class ObservatoryWindow:
                       (str(row['contributor']), 330),
                       (f"{number(row['lead_median'], 1)} h / {number(row['lead_p90'], 1)} h", 440),
                       (f"{row['opened']} / {row['closed']}", 590),
-                      (f"{number(row['load_pct'])} %", 760), (f"{number(row['mem_gib'], 1)} GiB", 830)]
+                      (f"{number(row['load_pct'])} %", 760), (f"{number(row['mem_gib'], 1)} GiB", 830),
+                      (f"{first_pass(row['audit'])} / {first_pass(row['ci'])}", 920)]
             for index, (value, cx) in enumerate(values):
                 if cx < width - 60:
                     room = (columns[index + 1][1] if index + 1 < len(columns) else width) - cx - 8
