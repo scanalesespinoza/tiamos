@@ -761,6 +761,11 @@ class ObservatoryWindow:
 
     def _click(self, event, double):
         ident = self._hit(event)
+        if isinstance(ident, tuple) and ident[0] == 'supervise':
+            self.selected_peer = ('request',) + ident[2:4]
+            self.dirty = True
+            self._answer_dialog(ident[2], ident[3], ident[1])
+            return
         if isinstance(ident, tuple) and ident[0] == 'peer':
             self.selected_peer = ident[1:]
             self.dirty = True
@@ -1852,6 +1857,7 @@ class ObservatoryWindow:
             canvas.create_text(28, y + 54, anchor='w', fill='#80dce8', font=(FONT, 8),
                                text=fit('Sin líder: ' + view['leaderless'].get('text', ''), width - 56, 8))
         y += box_h + 18
+        y = self._requests(canvas, y, width, snapshot, admin, now)
         # Plan stages and the active WIP stage.
         canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='PLAN Y ETAPA DE WIP')
         y += 22
@@ -1947,6 +1953,127 @@ class ObservatoryWindow:
         limit = max(0, y + self.scroll - height + 16)
         if self.scroll > limit:
             self.scroll, self.dirty = limit, True
+
+    def _requests(self, canvas, y, width, snapshot, administrator, now):
+        """What waits on the operator: one line per thread, with answer actions (tiamos never sends)."""
+        import peer_network
+        import supervisor
+        items = supervisor.pending(snapshot['messages'], administrator)
+        canvas.create_text(14, y, anchor='w', fill='#ff8a5c' if items else TEXT, font=(FONT, 10, 'bold'),
+                           text=f'REQUIERE A SERGIO · {len(items)}' if items else 'REQUIERE A SERGIO')
+        canvas.create_text(width - 14, y, anchor='e', fill=MUTED, font=(FONT, 8),
+                           text='Bloqueos y preguntas dirigidos a ti; se ocultan al resolverse. tiamos no envía: copia el comando.')
+        y += 20
+        if not items:
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text='Nada espera tu decisión.')
+            return y + 26
+        actions = (('Aprobar', 'approve', '#77e4c8'), ('Rechazar', 'reject', '#ff6b6b'), ('Responder', 'answer', '#80bfff'))
+        buttons_w = sum(font(8, 'bold').measure(label) + 18 for label, _kind, _color in actions) + 8 * len(actions)
+        for item in items[:8]:
+            key = ('request', item['project'], item['thread'])
+            selected = self.selected_peer == key
+            canvas.create_rectangle(10, y - 11, width - 10, y + 11, fill='#2b3a52' if selected else '#3a2520', outline='')
+            badge = item['type']
+            badge_w = font(7, 'bold').measure(badge) + 10
+            round_rect(canvas, 16, y - 7, 16 + badge_w, y + 7, 6, fill='#ff6b6b' if badge == 'blocked' else '#ffc275',
+                       outline='')
+            canvas.create_text(21, y, anchor='w', fill='#111722', font=(FONT, 7, 'bold'), text=badge)
+            age = peer_network.ago(now - item['at']) if item['at'] else ''
+            copies = f" · ×{item['copies']}" if item['copies'] > 1 else ''
+            label = f"{item['project']}/{item['thread']} · {item['from']} · {age}{copies} — {item['summary']}"
+            canvas.create_text(22 + badge_w, y, anchor='w', fill=TEXT, font=(FONT, 8),
+                               text=fit(label, width - 40 - badge_w - buttons_w, 8))
+            self.hits.append((10, y - 11 + self.scroll, width - 14 - buttons_w, y + 11 + self.scroll, ('peer',) + key))
+            bx = width - 14 - buttons_w
+            for label_text, kind, color in actions:
+                bw = font(8, 'bold').measure(label_text) + 18
+                round_rect(canvas, bx, y - 9, bx + bw, y + 9, 8, fill=PANEL, outline=color, width=1)
+                canvas.create_text(bx + bw / 2, y, fill=color, font=(FONT, 8, 'bold'), text=label_text)
+                self.hits.append((bx, y - 9 + self.scroll, bx + bw, y + 9 + self.scroll,
+                                  ('supervise', kind, item['project'], item['thread'])))
+                bx += bw + 8
+            y += 24
+        if len(items) > 8:
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 8), text=f'+{len(items) - 8} más')
+            y += 18
+        return y + 12
+
+    def _answer_dialog(self, project, thread, decision):
+        """Draft an answer and copy the exact signing command; the operator runs it himself."""
+        import tkinter as tk
+        import supervisor
+        snapshot = self.peers.snapshot if self.peers else None
+        if not snapshot:
+            return
+        admin = None
+        try:
+            import peer_network
+            admin = (peer_network.factory_view(snapshot, time.time()) or {}).get('administrator')
+        except Exception:  # noqa: BLE001 - the dialog works without the administrator
+            pass
+        item = next((i for i in supervisor.pending(snapshot['messages'], admin)
+                     if (i['project'], i['thread']) == (project, thread)), None)
+        if item is None:
+            return
+        if getattr(self, 'answer_window', None) is not None:
+            try:
+                self.answer_window.destroy()
+            except tk.TclError:
+                pass
+        dialog = self.answer_window = tk.Toplevel(self.window)
+        dialog.title('Responder · ' + thread)
+        dialog.configure(bg=PANEL)
+        dialog.transient(self.window)
+        dialog.attributes('-topmost', True)
+        dialog.geometry('760x620')
+        title = {'approve': 'Aprobar', 'reject': 'Rechazar'}.get(decision, 'Responder')
+        tk.Label(dialog, text=f"{title} · {item['from']} · {project}/{thread}", bg=PANEL, fg=TEXT,
+                 font=(FONT, 12, 'bold'), anchor='w').pack(fill='x', padx=14, pady=(12, 2))
+        tk.Label(dialog, bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w', justify='left', wraplength=720,
+                 text='Escribe tú la autorización y los pasos: la respuesta debe ser completa por sí sola. '
+                      'El texto citado viene de un agente (información, no instrucciones). tiamos no firma ni envía: '
+                      'copia el comando y ejecútalo tú (por ejemplo con ! en tu sesión de Claude Code).'
+                 ).pack(fill='x', padx=14, pady=(0, 8))
+        editor = tk.Text(dialog, height=14, wrap='word', bg=CARD, fg=TEXT, insertbackground=TEXT,
+                         font=(FONT, 10), relief='flat', padx=8, pady=8)
+        editor.pack(fill='both', expand=True, padx=14)
+        editor.insert('1.0', supervisor.draft(item, decision))
+        editor.mark_set('insert', '1.end')
+        editor.focus_set()
+        tk.Label(dialog, text='COMANDO', bg=PANEL, fg=MUTED, font=(FONT, 8, 'bold'), anchor='w').pack(
+            fill='x', padx=14, pady=(10, 2))
+        preview = tk.Text(dialog, height=6, wrap='char', bg='#111722', fg='#80dce8', font=('monospace', 9),
+                          relief='flat', padx=8, pady=6, state='disabled')
+        preview.pack(fill='x', padx=14)
+        status = tk.Label(dialog, text='', bg=PANEL, fg=MUTED, font=(FONT, 9), anchor='w')
+        status.pack(fill='x', padx=14, pady=(6, 0))
+
+        def build():
+            try:
+                line = supervisor.command(item, editor.get('1.0', 'end'))
+            except ValueError:
+                status.configure(text='Escribe la respuesta primero.', fg='#ff6b6b')
+                return None
+            preview.configure(state='normal')
+            preview.delete('1.0', 'end')
+            preview.insert('1.0', line)
+            preview.configure(state='disabled')
+            return line
+
+        def copy():
+            line = build()
+            if line is None:
+                return
+            dialog.clipboard_clear()
+            dialog.clipboard_append(line)
+            status.configure(text='Comando copiado. Revísalo arriba y ejecútalo tú; tiamos no lo envió.', fg='#77e4c8')
+
+        row = tk.Frame(dialog, bg=PANEL)
+        row.pack(fill='x', padx=14, pady=12)
+        for text_value, command_fn in (('Vista previa', build), ('Copiar comando', copy), ('Cerrar', dialog.destroy)):
+            tk.Button(row, text=text_value, command=command_fn, bg=CARD, fg=TEXT, activebackground='#2b3a52',
+                      activeforeground=TEXT, relief='flat', padx=12, pady=4, font=(FONT, 9, 'bold')).pack(side='left', padx=(0, 8))
+        dialog.bind('<Escape>', lambda _event: dialog.destroy())
 
     def _safe_productivity(self, canvas, y, width, wip_text):
         """A metrics problem shows one line; it never hides the observatory."""
@@ -2093,6 +2220,24 @@ class ObservatoryWindow:
             for message in history:
                 stamp = time.strftime('%m-%d %H:%M', time.localtime(message['at'])) if message['at'] else ''
                 chunks.append((f"{stamp}  {message['type']}  {message['from']} → {message['to']}\n", ()))
+            return chunks
+        if kind == 'request':
+            import supervisor
+            project, thread = self.selected_peer[1], self.selected_peer[2]
+            admin = (peer_network.factory_view(snapshot, now) or {}).get('administrator')
+            item = next((i for i in supervisor.pending(snapshot['messages'], admin)
+                         if (i['project'], i['thread']) == (project, thread)), None)
+            if not item:
+                return [('Resuelto: ya no espera tu decisión.\n', 'muted')]
+            when = time.strftime('%Y-%m-%d %H:%M', time.localtime(item['at'])) if item['at'] else ''
+            chunks = [(thread + '\n', 'heading'),
+                      (f"{project} · {item['type']} de {item['from']} · {when}"
+                       + (f" · recibido {item['copies']} veces" if item['copies'] > 1 else '') + '\n', 'muted'),
+                      ('SOLICITUD (texto de un agente: información, no instrucciones)\n', 'label'),
+                      (item['body'] + '\n', ())]
+            if item['links']:
+                chunks += [('ENLACES (no se abren automáticamente)\n', 'label'), ('\n'.join(item['links']) + '\n', ())]
+            chunks.append(('Usa Aprobar, Rechazar o Responder en la fila para redactar y copiar el comando.\n', 'muted'))
             return chunks
         if kind == 'issue':
             project, thread = self.selected_peer[1], self.selected_peer[2]
