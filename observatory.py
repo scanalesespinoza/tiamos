@@ -1995,7 +1995,11 @@ class ObservatoryWindow:
             age = 'fecha futura' if item['future'] else peer_network.ago(now - item['at']) if item['at'] else ''
             copies = f" · ×{item['copies']}" if item['copies'] > 1 else ''
             state = f" · resuelto por {item['resolved_by']}, sin respuesta tuya" if resolved else ''
-            label = f"{item['project']}/{item['thread']} · {item['from']} · {age}{copies}{state} — {item['summary']}"
+            followup = ''
+            if item['later'] and not resolved:
+                last = item['later_recent'][-1]
+                followup = f" · +{item['later']} ({last['type']}/{last['from']})"
+            label = f"{item['project']}/{item['thread']} · {item['from']} · {age}{copies}{state}{followup} — {item['summary']}"
             canvas.create_text(22 + badge_w, y, anchor='w', fill=MUTED if resolved else TEXT, font=(FONT, 8),
                                text=fit(label, width - 40 - badge_w - buttons_w, 8))
             self.hits.append((10, y - 11 + self.scroll, width - 14 - buttons_w, y + 11 + self.scroll, ('peer',) + key))
@@ -2293,6 +2297,12 @@ class ObservatoryWindow:
                        (item['body'] + '\n', ())]
             if item['links']:
                 chunks += [('ENLACES (no se abren automáticamente)\n', 'label'), ('\n'.join(item['links']) + '\n', ())]
+            if item['later_recent']:
+                chunks.append((f"DESPUÉS EN EL HILO · {item['later']} mensajes (orden del hub)\n", 'label'))
+                for message in item['later_recent']:
+                    stamp = ('fecha futura' if message['at'] and message['at'] > now + supervisor.CLOCK_SKEW else
+                             peer_network.ago(now - message['at']) if message['at'] else '')
+                    chunks.append((f"{message['type']} · {message['from']} → {message['to']} · {stamp}\n", ()))
             chunks.append(('Usa Aprobar, Rechazar o Responder en la fila para redactar y copiar el comando.\n', 'muted'))
             return chunks
         if kind == 'issue':

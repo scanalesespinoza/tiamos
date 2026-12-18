@@ -79,6 +79,22 @@ class PendingTests(unittest.TestCase):
                          message('blocked', 'antigravity', to='human', thread='b', seq=100)], now=NOW)
         self.assertEqual([i['thread'] for i in items], ['b', 'a'])
 
+    def test_later_activity_is_reported_in_hub_order_but_never_closes(self):
+        request = message('blocked', 'antigravity', to='human', thread='ai-sdlc-1284', project='ai-sdlc', seq=100)
+        handoff = message('handoff-ready', 'claude', to='codex', thread='ai-sdlc-1284', project='ai-sdlc', seq=105,
+                          ago=-86400 * 365)  # dated a year ahead
+        review = message('review-result', 'codex', to='claude', thread='ai-sdlc-1284', project='ai-sdlc', seq=110,
+                         ago=86400)  # dated a day back, but newest in the hub
+        earlier = message('note', 'claude', thread='ai-sdlc-1284', project='ai-sdlc', seq=90)
+        elsewhere = message('note', 'claude', thread='ai-sdlc-9', project='ai-sdlc', seq=120)
+        other_project = message('note', 'claude', thread='ai-sdlc-1284', project='coord', seq=121)
+        item = pending([earlier, request, review, handoff, elsewhere, other_project], now=NOW)[0]
+        self.assertIsNone(item['resolved_by'])
+        self.assertEqual(item['later'], 2)
+        self.assertEqual([m['type'] for m in item['later_recent']], ['handoff-ready', 'review-result'],
+                         'Hub order, not sender clocks')
+        self.assertEqual(pending([request], now=NOW)[0]['later'], 0)
+
     def test_only_github_issue_or_pr_links_are_offered(self):
         item = pending([message('blocked', 'codex', to='human', refs=[
             'https://github.com/os-santiago/ai-sdlc/pull/1442', 'javascript:alert(1)',
