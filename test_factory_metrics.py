@@ -219,25 +219,71 @@ class FirstPassTests(unittest.TestCase):
         self.assertEqual(summarize(parse(lines(backfill, future))[0])['ci'], (36, 69),
                          'A future taken time does not win')
 
-    def test_gate_compares_the_latest_rate_with_the_pooled_baseline(self):
-        days = parse(lines(with_first_pass(DAY16, **{'ai-sdlc': (None, (36, 69))}),
-                           with_first_pass(DAY17, **{'ai-sdlc': ((1, 5), (42, 61)), 'context-peer': (None, (19, 25))})))
-        result = gate(days, WIP.replace('the baseline', 'the 2026-12-16..18 baseline'))
+    def baseline_days(self, *extra):
+        return parse(lines(with_first_pass(DAY16, **{'ai-sdlc': (None, (36, 69))}),
+                           with_first_pass(DAY17, **{'ai-sdlc': ((1, 5), (42, 61)), 'context-peer': (None, (19, 25))}),
+                           *extra))
+
+    def test_a_day_inside_the_baseline_window_is_never_judged_against_itself(self):
+        result = gate(self.baseline_days(), WIP.replace('the baseline', 'the 2026-12-16..18 baseline'))
+        first = result['first_pass']
+        self.assertEqual(first['window'], ['2026-12-16', '2026-12-18'])
+        self.assertEqual(first['status'], 'forming')
+        self.assertAlmostEqual(first['ci']['rate'], 61 / 86 * 100)
+        self.assertIsNone(first['ci']['ok'], 'No vacuous pass while the baseline is forming')
+        self.assertIsNone(first['audit']['ok'])
+
+    def test_a_day_after_the_window_is_compared_with_the_pooled_baseline(self):
+        day19 = with_first_pass(dict(DAY17, day='2026-12-19'), **{'ai-sdlc': ((3, 4), (30, 60))})
+        result = gate(self.baseline_days(day19), WIP.replace('the baseline', 'the 2026-12-16..17 baseline'))
         ci, audit = result['first_pass']['ci'], result['first_pass']['audit']
-        self.assertEqual(result['first_pass']['window'], ['2026-12-16', '2026-12-18'])
-        self.assertAlmostEqual(ci['rate'], 61 / 86 * 100)
+        self.assertIsNone(result['first_pass']['status'])
         self.assertAlmostEqual(ci['baseline'], 97 / 155 * 100)
-        self.assertTrue(ci['ok'])
-        self.assertEqual((audit['rate'], audit['baseline'], audit['ok']), (20.0, 20.0, True), 'Baseline starts when data does')
-        self.assertIsNone(gate(days, WIP)['first_pass']['ci']['ok'], 'No baseline window published: unknown')
+        self.assertFalse(ci['ok'], '50 % is below the 62.6 % baseline')
+        self.assertEqual((audit['rate'], audit['baseline'], audit['ok']), (75.0, 20.0, True))
+        self.assertIsNone(gate(self.baseline_days(day19), WIP)['first_pass']['ci']['ok'], 'No window published')
+
+    def test_a_window_older_than_the_data_read_is_incomplete(self):
+        day19 = with_first_pass(dict(DAY17, day='2026-12-19'), **{'ai-sdlc': (None, (30, 60))})
+        result = gate(self.baseline_days(day19), 'rates not lower than the 2026-12-10..17 baseline')
+        self.assertEqual(result['first_pass']['status'], 'incomplete')
+        self.assertIsNone(result['first_pass']['ci']['ok'])
+
+    def test_zero_items_are_reported_not_hidden(self):
+        day = with_first_pass(DAY17, **{'ai-sdlc': (None, (0, 0))})
+        result = gate(parse(lines(day)), WIP)
+        self.assertEqual(result['first_pass']['ci']['items'], 0)
+        self.assertIsNone(result['first_pass']['ci']['rate'])
+
+    def test_taken_must_be_strict_aware_and_not_ahead_of_now(self):
+        from factory_metrics import parse_day
+        now = 1797000000.0  # 2026-12-12
+        stamp = lambda value: parse_day(dict(DAY16, taken=value), now=now)['taken']
+        self.assertIsNotNone(stamp('2026-12-11T10:00:00+00:00'))
+        self.assertIsNotNone(stamp('2026-12-11T10:00:00.123456Z'))
+        self.assertIsNone(stamp('2026-12-11T10:00:00'), 'Naive times cannot be ordered')
+        self.assertIsNone(stamp('2026-12-11'), 'Date only')
+        self.assertIsNone(stamp('2026-W50-5'), 'Week date')
+        self.assertIsNone(stamp('2026-12-13T10:00:00+00:00'), 'Ahead of now')
+
+    def test_equal_or_missing_taken_falls_back_to_file_order(self):
+        first = with_first_pass(dict(DAY16, taken='2026-12-18T18:00:00+00:00'), **{'ai-sdlc': (None, (1, 2))})
+        second = with_first_pass(dict(DAY16, taken='2026-12-18T18:00:00+00:00'), **{'ai-sdlc': (None, (2, 2))})
+        undated = with_first_pass(DAY16, **{'ai-sdlc': (None, (0, 2))})
+        undated.pop('taken')
+        self.assertEqual(summarize(parse(lines(first, second))[0])['ci'], (2, 2), 'Tie: the later line wins')
+        self.assertEqual(summarize(parse(lines(first, undated))[0])['ci'], (1, 2), 'A valid taken outranks none')
 
     def test_baseline_window_forms(self):
         from factory_metrics import baseline_window
         import datetime
-        self.assertEqual(baseline_window('the 2026-12-16..2026-12-18 baseline'),
+        self.assertEqual(baseline_window('the 2026-12-16..2026-12-18 Baseline'),
                          (datetime.date(2026, 12, 16), datetime.date(2026, 12, 18)))
-        self.assertIsNone(baseline_window('2026-12-18..16'), 'Reversed')
-        self.assertIsNone(baseline_window('2026-02-30..31'), 'Impossible date')
+        self.assertIsNone(baseline_window('2026-12-18..16 baseline'), 'Reversed')
+        self.assertIsNone(baseline_window('2026-02-30..31 baseline'), 'Impossible date')
+        self.assertEqual(baseline_window('freeze 2026-12-01..05; the 2026-12-16..18 baseline'),
+                         (datetime.date(2026, 12, 16), datetime.date(2026, 12, 18)), 'Only the range named baseline')
+        self.assertIsNone(baseline_window('freeze 2026-12-01..05 only'))
 
 
 if __name__ == '__main__':

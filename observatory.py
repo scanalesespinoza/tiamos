@@ -1952,10 +1952,17 @@ class ObservatoryWindow:
             (f"RAM libre {number(check['mem_gib'], 1)} GiB" + (f" ≥ {number(check['memory_floor'], 0 if float(check['memory_floor']).is_integer() else 1)}" if check['memory_floor'] is not None else ''),
              check['memory']),
         ]
+        status = check['first_pass']['status']
         for kind, label in (('audit', 'Auditoría a la primera'), ('ci', 'CI a la primera')):
             item = check['first_pass'][kind]
-            if item['rate'] is None:
+            if item['items'] == 0:
+                chips.append((f'{label}: 0 elementos', None))
+            elif item['rate'] is None:
                 chips.append((f'{label}: sin dato', None))
+            elif status == 'forming':
+                chips.append((f"{label} {number(item['rate'])} % · base en curso", None))
+            elif status == 'incomplete':
+                chips.append((f"{label} {number(item['rate'])} % · base incompleta", None))
             else:
                 base = f" ≥ base {number(item['baseline'])} %" if item['baseline'] is not None else ' · sin base'
                 chips.append((f"{label} {number(item['rate'])} %{base}", item['ok']))
@@ -1965,8 +1972,9 @@ class ObservatoryWindow:
         for label, passed in chips:
             mark = '✓ ' if passed else '✗ ' if passed is False else '· '
             color = '#77e4c8' if passed else '#ff6b6b' if passed is False else MUTED
+            label = fit(label, width - 60, 8, 'bold')
             text_w = font(8, 'bold').measure(mark + label) + 16
-            if x + text_w > width - 14:
+            if x > 14 and x + text_w > width - 14:
                 x, y = 14, y + 24
             round_rect(canvas, x, y - 9, x + text_w, y + 9, 8, fill=PANEL, outline=color, width=1)
             canvas.create_text(x + 8, y, anchor='w', fill=color, font=(FONT, 8, 'bold'), text=mark + label)
@@ -1977,7 +1985,7 @@ class ObservatoryWindow:
         top = max([row['merged'] for row in rows] + [1])
         columns = [('Día', 14), ('Fusionados (fábrica)', 110), ('Contribuidores', 330), ('Lead mediana / p90 máx.', 440),
                    ('Issues abiertos / cerrados', 590), ('Carga', 760), ('RAM libre', 830),
-                   ('A la primera: auditoría / CI', 920)]
+                   ('1ª: aud. / CI', 920)]
         for index, (title, cx) in enumerate(columns):
             if cx < width - 60:
                 room = (columns[index + 1][1] if index + 1 < len(columns) else width) - cx - 8

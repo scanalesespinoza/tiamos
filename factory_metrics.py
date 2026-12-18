@@ -31,7 +31,9 @@ NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 LOAD_LIMIT = re.compile(r'load below (\d{1,3})\s*%', re.I)
 MEMORY_FLOOR = re.compile(r'at least (\d{1,3}(?:\.\d+)?)\s*GiB', re.I)
 # "the 2026-12-16..18 baseline" or "2026-12-16..2026-12-18".
-BASELINE = re.compile(r'(\d{4}-\d{2}-\d{2})\s*\.\.\s*(\d{4}-\d{2}-\d{2}|\d{2})\b')
+BASELINE = re.compile(r'(\d{4}-\d{2}-\d{2})\s*\.\.\s*(\d{4}-\d{2}-\d{2}|\d{2})\s+baseline\b', re.I | re.A)
+TAKEN = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$', re.A)
+FUTURE_SKEW = 300.0  # seconds a writer's clock may run ahead
 # First-pass counts per repository: field -> (total key, passed key). A missing field is no data, never zero.
 FIRST_PASS = {'audit': ('audit_first_pass', 'reviewed', 'first_pass'),
               'ci': ('ci_first_pass', 'heads', 'green_first')}
@@ -62,28 +64,29 @@ def _date(value, today):
     return date if date <= today + datetime.timedelta(days=1) else None
 
 
-def _taken(value, today):
-    """When the record was written, as a timestamp; None if absent, invalid or in the future."""
-    if not isinstance(value, str) or len(value) > 40:
+def _taken(value, now):
+    """When the record was written, as a timestamp.
+
+    None if absent, not strict ISO 8601 with an explicit offset (a naive time
+    cannot be ordered against aware ones), or later than now plus a small skew.
+    """
+    if not isinstance(value, str) or not TAKEN.match(value):
         return None
     try:
-        moment = datetime.datetime.fromisoformat(value)
-    except ValueError:
+        stamp = datetime.datetime.fromisoformat(value.replace('Z', '+00:00')).timestamp()
+    except (ValueError, OverflowError, OSError):
         return None
-    if moment.tzinfo is None:
-        moment = moment.replace(tzinfo=datetime.timezone.utc)
-    if moment.date() > today + datetime.timedelta(days=1):
-        return None
-    return moment.timestamp()
+    return stamp if stamp <= now + FUTURE_SKEW else None
 
 
-def parse_day(record, today=None):
+def parse_day(record, today=None, now=None):
     """One validated day, or None. Only known fields with sane types survive."""
+    now = time.time() if now is None else now
     today = today or datetime.date.today()
     if not isinstance(record, dict) or _date(record.get('day'), today) is None:
         return None
     host = record.get('host') if isinstance(record.get('host'), dict) else {}
-    day = {'day': record['day'], 'taken': _taken(record.get('taken'), today),
+    day = {'day': record['day'], 'taken': _taken(record.get('taken'), now),
            'host': {'cpus': _count(host.get('cpus')), 'load1': _number(host.get('load1'), 0, 1e4),
                     'load15': _number(host.get('load15'), 0, 1e4),
                     'mem_available_gib': _number(host.get('mem_available_gib'), 0, 1e5)},
@@ -114,16 +117,17 @@ def parse_day(record, today=None):
     return day
 
 
-def parse(data, today=None):
+def parse(data, today=None, now=None):
     """Days from JSON Lines bytes, oldest first, one per date.
 
     A day written more than once (backfills) keeps the record with the newest
-    valid "taken" time; ties and records without one fall back to file order.
+    valid "taken" time. A record without a valid one ranks below any record
+    that has one; among equals, the later line in the file wins.
     """
     days, ranks = {}, {}
     for index, line in enumerate(data.splitlines()):
         try:
-            day = parse_day(json.loads(line), today)
+            day = parse_day(json.loads(line), today, now)
         except (ValueError, UnicodeDecodeError, RecursionError, ArithmeticError):
             continue
         if day:
@@ -217,16 +221,31 @@ def gate(days, wip_text):
 
 
 def _first_pass(rows, latest, window):
-    result = {'window': [day.isoformat() for day in window] if window else None}
+    """Each rate against the baseline window.
+
+    The checked day must come after the window: a day inside it is part of the
+    baseline itself, so the check stays unknown ("base en curso"). A window that
+    starts before the oldest day read is incomplete and also stays unknown.
+    """
+    result = {'window': [day.isoformat() for day in window] if window else None, 'status': None}
+    latest_day = datetime.date.fromisoformat(latest['day']) if latest else None
+    if window and latest_day is not None:
+        oldest = datetime.date.fromisoformat(rows[0]['day'])
+        if latest_day <= window[1]:
+            result['status'] = 'forming'
+        elif window[0] < oldest:
+            result['status'] = 'incomplete'
     for kind in FIRST_PASS:
-        current = rate(latest[kind]) if latest else None
+        counts_now = latest[kind] if latest else None
+        current = rate(counts_now)
         pooled = None
         if window:
             counts = [row[kind] for row in rows
                       if row[kind] and window[0] <= datetime.date.fromisoformat(row['day']) <= window[1]]
             pooled = rate((sum(c[0] for c in counts), sum(c[1] for c in counts))) if counts else None
-        result[kind] = {'rate': current, 'baseline': pooled,
-                        'ok': (current >= pooled - 1e-9) if current is not None and pooled is not None else None}
+        comparable = result['status'] is None and current is not None and pooled is not None
+        result[kind] = {'rate': current, 'baseline': pooled, 'items': counts_now[1] if counts_now else None,
+                        'ok': (current >= pooled - 1e-9) if comparable else None}
     return result
 
 
