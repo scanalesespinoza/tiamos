@@ -11,7 +11,6 @@ import sqlite3
 import subprocess
 import sys
 import threading
-import traceback
 import time
 from window_focus import Windows, WindowSnapshot, FULL_SIZE, HALF_SIZE, avatar_size, dock_position, foreground_selection
 from cli_sessions import registrations, create_session, launch, thread_info
@@ -46,6 +45,7 @@ def running():
 
 
 from session_trace import Trace
+from loop_guard import QUIT, StepGuard
 
 CLIENT_SCAN_SECONDS = 10
 STATUS_HEARTBEAT_SECONDS = 3  # well inside running()'s 8 s window, even under load
@@ -230,6 +230,9 @@ def serve():
                 entry['paint'].configure('title', fg=theme['foreground'])
                 entry['paint'].configure('label', fg=theme['foreground'])
                 entry['paint'].configure('badge', fg=theme['notice'])
+                # Drop the shown image before freeing it: Tk re-resolves a label's
+                # image on every configure, and a hidden avatar is not repainted.
+                entry['paint'].configure('picture', image='')
                 entry['animations'].clear()
                 entry['frame'] = 0
 
@@ -584,12 +587,14 @@ def serve():
 
     def quit_all():
         stop.set()
-        hotkeys.close()
-        peers.close()
-        for ident, entry in widgets.items():
-            save_position(ident, entry['window'])
-        atomic_json(STATE / 'status.json', {'heartbeat': 0, 'running': False})
-        root.destroy()
+        try:
+            hotkeys.close()
+            peers.close()
+            for ident, entry in widgets.items():
+                save_position(ident, entry['window'])
+            atomic_json(STATE / 'status.json', {'heartbeat': 0, 'running': False})
+        finally:
+            root.destroy()  # quitting never leaves a running app without its worker
 
     def make_widget(chat):
         ident = chat['id']
@@ -729,20 +734,17 @@ def serve():
     tick_number = 0
     last_status = [None, 0.0]
 
-    tick_failures = [0]
+    tick_guard = StepGuard('tiamos tick')
 
     def tick():
         # The loop always reschedules itself: one failing step (a UI bug, a bad
         # file) must never freeze every avatar and the observatory.
-        try:
-            if tick_step() is False:
-                return  # quitting
-        except Exception as error:  # noqa: BLE001
-            tick_failures[0] += 1
-            if tick_failures[0] in (1, 10, 100) or tick_failures[0] % 1000 == 0:
-                print(f'tiamos tick error #{tick_failures[0]}: {type(error).__name__}: {error}',
-                      file=sys.stderr, flush=True)
-                traceback.print_exc()
+        nonlocal tick_number
+        if tick_guard.run(tick_step) is QUIT:
+            return
+        # Advanced even after a failure, so periodic work keyed on the counter
+        # does not repeat every 100 ms.
+        tick_number += 1
         root.after(100, tick)
 
     def tick_step():
@@ -756,7 +758,7 @@ def serve():
         if (STATE / 'stop').exists():
             (STATE / 'stop').unlink(missing_ok=True)
             quit_all()
-            return False
+            return QUIT
         while True:
             try:
                 action = hotkeys.events.get_nowait()
@@ -1020,7 +1022,6 @@ def serve():
             if comparable != last_status[0] or time.time() - last_status[1] >= STATUS_HEARTBEAT_SECONDS:
                 atomic_json(STATE / 'status.json', status)
                 last_status[0], last_status[1] = comparable, status['heartbeat']
-        tick_number += 1
 
     threading.Thread(target=worker, daemon=True).start()
     root.after(100, tick)

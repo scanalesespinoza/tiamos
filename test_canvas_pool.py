@@ -24,8 +24,15 @@ class FakeCanvas:
     def coords(self, item, *coords):
         self.items[item]['coords'] = list(coords)
 
+    freed = ()
+
     def itemconfigure(self, item, **options):
-        self.items[item].update(options)
+        current = self.items[item]
+        if 'image' in options and current['kind'] != 'image':
+            raise ValueError('unknown option "-image"')
+        if current['kind'] == 'image' and options.get('image', current.get('image')) in self.freed:
+            raise ValueError(f'image "{current.get("image")}" does not exist')
+        current.update(options)
 
     def tag_raise(self, item):
         self.raised.append(item)
@@ -102,12 +109,27 @@ class FreedImageTests(unittest.TestCase):
         item = pool.create_image(1, 1, image='pyimage7')
         pool.end()
         pool.delete('all')
-        pool.end()  # the view freed pyimage7; Tk would fail re-resolving it on any later configure
+        canvas.freed = {'pyimage7'}  # the view dropped its frames
+        pool.end()  # would raise in Tk if the hidden item kept pyimage7
         self.assertEqual(canvas.items[item]['state'], 'hidden')
         self.assertEqual(canvas.items[item]['image'], '')
         pool.delete('all')
         self.assertEqual(pool.create_image(2, 2, image='pyimage8'), item, 'Reused with the new image')
         self.assertEqual(canvas.items[item]['image'], 'pyimage8')
+
+    def test_other_kinds_never_receive_an_image_option(self):
+        canvas = FakeCanvas()
+        pool = CanvasPool(canvas)
+        pool.delete('all')
+        pool.create_rectangle(0, 0, 1, 1, fill='red')
+        pool.create_image(1, 1, image='a', anchor='nw')
+        pool.end()
+        pool.delete('all')
+        canvas.freed = {'a'}
+        pool.end()
+        pool.delete('all')
+        pool.create_image(3, 3, image='b', anchor='nw')  # reuse with extra options after a free
+        pool.end()
 
 
 if __name__ == '__main__':
