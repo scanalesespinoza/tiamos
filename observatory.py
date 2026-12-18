@@ -1576,9 +1576,11 @@ class ObservatoryWindow:
         import peer_network
         canvas = self.body
         colors = {'working': '#77e4c8', 'waiting-review': '#80bfff', 'blocked': '#ff6b6b', 'messaging': '#b9a2ff',
-                  'listening': '#80bfff', 'idle': '#869bb2', 'offline': '#5c6778', 'unknown': '#5c6778'}
+                  'listening': '#80bfff', 'resting': '#d3a0ff', 'idle': '#869bb2', 'offline': '#5c6778',
+                  'unknown': '#5c6778'}
         labels = {'working': 'Trabajando', 'waiting-review': 'Espera revisión', 'blocked': 'Bloqueado',
                   'messaging': 'Activo por mensajes', 'listening': 'Esperando mensajes', 'idle': 'En pausa',
+                  'resting': 'Descansando',
                   'offline': 'Sin presencia', 'unknown': 'Sin actividad'}
         color = colors[agent['state']]
         selected = self.selected_peer == ('agent', agent['agent'])
@@ -1606,6 +1608,12 @@ class ObservatoryWindow:
         tag_w = font(7, 'bold').measure(tag) + 12
         round_rect(canvas, x + 88, y + 28, x + 88 + tag_w, y + 42, 7, fill='#2b3a52', outline='')
         canvas.create_text(x + 94, y + 35, anchor='w', fill='#80dce8', font=(FONT, 7, 'bold'), text=tag)
+        if agent.get('account'):
+            # The provider label the agent publishes (validated: provider plus a short alias).
+            account_w = font(7, 'bold').measure(agent['account']) + 12
+            round_rect(canvas, x + 94 + tag_w, y + 28, x + 94 + tag_w + account_w, y + 42, 7, fill='#3b2f52', outline='')
+            canvas.create_text(x + 100 + tag_w, y + 35, anchor='w', fill='#d3a0ff', font=(FONT, 7, 'bold'),
+                               text=agent['account'])
         pill = labels[agent['state']]
         pill_w = font(8, 'bold').measure(pill) + 14
         round_rect(canvas, x + 88, y + 46, x + 88 + pill_w, y + 62, 8, fill=color, outline='')
@@ -1616,6 +1624,21 @@ class ObservatoryWindow:
             label, color = indicator
             source = agent.get('mode_source')
             lines.append(('● ' + label + (f' ({source})' if source else ''), color))
+        if agent.get('unsafe'):
+            unsafe = agent['unsafe']
+            lines.append((f"pid {unsafe['pid']} sin salida confirmada · {unsafe['thread']}", '#ff6b6b'))
+        if agent.get('rest_until') is not None:
+            reason = {'usage-limit': 'límite de uso', 'manual': 'manual'}.get(agent['rest_reason'], '')
+            remaining = agent['rest_until'] - now
+            if remaining > 0:
+                left = peer_network.ago(remaining).replace('hace ', '')
+                when = f"hasta {time.strftime('%H:%M', time.localtime(agent['rest_until']))} ({left})"
+            else:
+                when = 'plazo vencido, probando'
+            lines.append((f'{when}' + (f' · {reason}' if reason else ''), '#d3a0ff'))
+        if agent.get('task_thread'):
+            since = f" · desde {peer_network.ago(now - agent['task_started'])}" if agent.get('task_started') else ''
+            lines.append((f"tarea: {agent['task_thread']}{since}", TEXT))
         if agent['instances']:
             # Hosts are declared by each instance, not attested by the hub.
             per_host = ', '.join(f'{host} ×{count}' for host, count in sorted(agent['host_counts'].items()))
@@ -1662,6 +1685,11 @@ class ObservatoryWindow:
             canvas.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, fill='#ff6b6b', outline='')
             canvas.create_line(cx - 6, cy, cx + 6, cy, fill='#111722', width=3)
             label, color = 'bloqueado', '#ff6b6b'
+        elif mode == 'resting':
+            # A crescent: resting until a deadline, not failing.
+            canvas.create_oval(cx - 10, cy - 10, cx + 10, cy + 10, fill='#d3a0ff', outline='')
+            canvas.create_oval(cx - 4, cy - 13, cx + 14, cy + 5, fill=CARD, outline='')
+            label, color = 'descansando', '#d3a0ff'
         else:
             return None
         return label, color
@@ -1806,7 +1834,8 @@ class ObservatoryWindow:
         admin = view['administrator']
         box_h = 70 if view['leaderless'] else 50
         round_rect(canvas, 14, y, width - 14, y + box_h, 10, fill=PANEL, outline='#2a3546', width=2)
-        state = ('presente' if view['administrator_present'] else 'ausente') if admin else 'no declarado'
+        state = ('presente' if view['administrator_present'] else
+                 'descansando' if view.get('administrator_state') == 'resting' else 'ausente') if admin else 'no declarado'
         canvas.create_text(28, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
                            text=f"Administrador (rol): {admin or '—'} · {state}")
         plan_date = (view['plan'] or {}).get('ts', '')[:16].replace('T', ' ')

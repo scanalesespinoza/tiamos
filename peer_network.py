@@ -36,10 +36,18 @@ MAX_LINE = 4 * 1024 * 1024
 STALE_AFTER = 300
 PRESENCE_TTL = 15 * 60
 # 'listening' (blocked in a fetch, waiting for messages) comes with per-instance presence (context-peer #22).
-STATES = ('working', 'waiting-review', 'blocked', 'idle', 'listening')
+# 'resting' (usage limit or manual rest, with a UTC deadline) comes from context-peer #30.
+STATES = ('working', 'waiting-review', 'blocked', 'idle', 'listening', 'resting')
 MAX_INSTANCES = 16
 # Blocked first: it usually needs attention, and a working sibling must not hide it.
-STATE_PRIORITY = {'blocked': 0, 'working': 1, 'waiting-review': 2, 'listening': 3, 'idle': 4}
+STATE_PRIORITY = {'blocked': 0, 'working': 1, 'waiting-review': 2, 'listening': 3, 'resting': 4, 'idle': 5}
+# context-peer's public provider label: never a login, account id or secret.
+ACCOUNT = re.compile(r'^(?:openai|google|qwen|local|anthropic)(?:-[a-z][a-z0-9-]{0,11})?$', re.A)
+# Extended presence times are UTC ISO 8601 exactly as context-peer writes them.
+UTC_TIME = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$', re.A)
+REST_REASONS = ('usage-limit', 'manual')
+# A worker that could not confirm its child stopped posts this; the agent stays blocked until cleared.
+UNSAFE_EXIT = re.compile(r'\bchild-exit-unconfirmed pid=(\d{1,10})\b', re.A)
 HOST = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$')  # ASCII only: no look-alike labels
 INSTANCE = re.compile(r'^[0-9a-f]{8}$')
 CLOCK_SKEW = 60
@@ -74,6 +82,11 @@ def parse_ts(value):
     return stamp.timestamp()
 
 
+def utc_time(value):
+    """A timestamp from a strict UTC ISO 8601 value (extended presence fields), else None."""
+    return parse_ts(value) if isinstance(value, str) and UTC_TIME.match(value) else None
+
+
 def validate(raw, now=None):
     """A clean snapshot from one helper line, or None when it is not acceptable."""
     now = time.time() if now is None else now
@@ -98,7 +111,14 @@ def validate(raw, now=None):
                          # Optional per-instance fields (requested from context-peer); absent today.
                          'host': entry['host'] if isinstance(entry.get('host'), str) and HOST.match(entry['host']) else '',
                          'instance': entry['instance'] if isinstance(entry.get('instance'), str)
-                         and INSTANCE.match(entry['instance']) else ''})
+                         and INSTANCE.match(entry['instance']) else '',
+                         # Extended presence (context-peer #30); absent in older records.
+                         'account': entry['account'] if isinstance(entry.get('account'), str)
+                         and ACCOUNT.match(entry['account']) else '',
+                         'until': utc_time(entry.get('until')) if status == 'resting' else None,
+                         'reason': entry['reason'] if status == 'resting' and entry.get('reason') in REST_REASONS else '',
+                         'started': utc_time(entry.get('started')) if status == 'working' else None,
+                         'thread': token(entry.get('thread')) if status == 'working' else ''})
     messages = []
     for item in items('messages', list)[-400:]:
         if not isinstance(item, dict) or item.get('type') not in MESSAGE_TYPES or not token(item.get('from')):
@@ -163,6 +183,7 @@ def agents_view(snapshot, now=None):
     last = {}
     for message in snapshot['messages']:
         last[message['from']] = message
+    unsafe = unsafe_exits(snapshot['messages'])
     agents = []
     for name in names:
         entry, message = presence.get(name), last.get(name)
@@ -170,6 +191,8 @@ def agents_view(snapshot, now=None):
         # Without fresh presence, a recent verified message still proves activity.
         recent = message and fresh(message['at'])
         state = entry['status'] if live_presence else 'messaging' if recent else 'offline' if message or entry else 'unknown'
+        if name in unsafe:
+            state = 'blocked'  # sticky: a later presence never hides an unconfirmed child exit
         live = list(instances.get(name, {}).values())
         host_counts = {}
         for item in live:
@@ -178,6 +201,8 @@ def agents_view(snapshot, now=None):
         hosts = sorted(host_counts)
         sent = [m['at'] for m in snapshot['messages'] if m['from'] == name and m['at'] and m['at'] <= now + CLOCK_SKEW]
         mode, source = activity_mode(state, max(sent, default=None), now)
+        if name in unsafe:
+            source = 'proceso hijo sin confirmar'
         agents.append({'agent': name, 'human': name == 'human', 'state': state,
                        'mode': mode, 'mode_source': source,
                        # Instances and hosts are known only when presence carries them per instance.
@@ -186,14 +211,47 @@ def agents_view(snapshot, now=None):
                        'project': (entry or {}).get('project') or (message or {}).get('project', ''),
                        'note': entry['note'] if live_presence else '',
                        'presence_at': entry['at'] if entry else None,
+                       'account': (entry or {}).get('account', ''),
+                       'rest_until': entry['until'] if live_presence and entry['status'] == 'resting' else None,
+                       'rest_reason': entry['reason'] if live_presence and entry['status'] == 'resting' else '',
+                       'task_thread': entry['thread'] if live_presence and entry['status'] == 'working' else '',
+                       'task_started': entry['started'] if live_presence and entry['status'] == 'working' else None,
+                       'unsafe': unsafe.get(name),
                        'last_message': message, 'last_at': max(filter(None, [(entry or {}).get('at'),
                                                                           (message or {}).get('at')]), default=None)})
-    order = {'working': 0, 'waiting-review': 1, 'blocked': 2, 'listening': 3, 'messaging': 4, 'idle': 5,
-             'offline': 6, 'unknown': 7}
+    order = {'working': 0, 'waiting-review': 1, 'blocked': 2, 'listening': 3, 'resting': 4, 'messaging': 5,
+             'idle': 6, 'offline': 7, 'unknown': 8}
     return sorted(agents, key=lambda a: (a['human'], order[a['state']], -(a['last_at'] or 0), a['agent']))
 
 
 WORKING_WINDOW = 5 * 60
+UNSAFE_CLEARS = ('release', 'ack')
+
+
+def unsafe_exits(messages):
+    """Agents whose worker reported an unconfirmed child exit, not yet cleared.
+
+    The report is a signed ``blocked`` message whose body carries
+    ``child-exit-unconfirmed pid=N``. It stays until a later message on the same
+    thread clears it: a release or ack from that agent, or an answer from the human.
+    """
+    open_reports = {}
+    for message in sorted(messages, key=lambda m: (m['at'] or 0, m['seq'])):
+        key = (message['project'], message['thread'])
+        match = UNSAFE_EXIT.search(message['body']) if message['type'] == 'blocked' else None
+        if match:
+            open_reports[(message['from'], key)] = {'pid': int(match.group(1)), 'at': message['at'],
+                                                    'project': message['project'], 'thread': message['thread']}
+        elif message['type'] in UNSAFE_CLEARS:
+            open_reports.pop((message['from'], key), None)
+        elif message['type'] == 'answer' and message['from'] == 'human':
+            for report in [r for r in open_reports if r[1] == key]:
+                open_reports.pop(report)
+    result = {}
+    for (agent, _key), report in open_reports.items():
+        if agent not in result or (report['at'] or 0) > (result[agent]['at'] or 0):
+            result[agent] = report
+    return result
 
 
 def activity_mode(state, last_sent, now):
@@ -213,6 +271,8 @@ def activity_mode(state, last_sent, now):
         return 'idle', 'presencia'
     if state == 'blocked':
         return 'blocked', 'presencia'
+    if state == 'resting':
+        return 'resting', 'presencia'
     if last_sent and now - last_sent <= WORKING_WINDOW:
         return 'working', 'según mensajes'
     if last_sent and now - last_sent <= PRESENCE_TTL:
@@ -536,6 +596,8 @@ def factory_view(snapshot, now=None):
     admin_present = bool(admin and agents.get(admin, {}).get('state') in
                          ('working', 'waiting-review', 'blocked', 'listening', 'idle', 'messaging'))
     return {'administrator': admin, 'administrator_present': admin_present,
+            # A resting administrator is not acting: shown as resting, not present.
+            'administrator_state': agents.get(admin, {}).get('state') if admin else None,
             'leaderless': leaderless, 'wip': wip, 'plan': plan, 'stages': stages, 'current_stage': current,
             'tasks': agent_tasks(snapshot['messages'], now)}
 

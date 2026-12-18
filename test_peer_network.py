@@ -307,6 +307,29 @@ class InstallerTests(unittest.TestCase):
         broken.write_bytes(b'not a tar')
         self.assertIsNone(installer.bundle_role(broken))
 
+    @unittest.skipUnless(os.name == 'posix' and hasattr(os, 'getuid') and os.getuid() != 0, 'desktop user only')
+    def test_upgrade_client_needs_an_existing_install_and_never_a_bundle(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location('install_context_peer', Path(__file__).parent / 'scripts' / 'install_context_peer.py')
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        calls = []
+        with patch.object(installer, 'VENV', Path(folder.name) / 'venv'), \
+             patch.object(installer, 'CONFIG_DIR', Path(folder.name) / 'cfg'), \
+             patch.object(installer, 'install_client', calls.append), \
+             patch('sys.argv', ['install', '--upgrade-client']):
+            with self.assertRaises(SystemExit):
+                installer.main()
+            (Path(folder.name) / 'venv/bin').mkdir(parents=True)
+            (Path(folder.name) / 'venv/bin/python').write_text('')
+            (Path(folder.name) / 'cfg').mkdir()
+            (Path(folder.name) / 'cfg/config.toml').write_text('role = "observer"\n')
+            installer.main()
+        self.assertEqual(calls, [installer.CONTEXT_PEER])
+
 
 class ChangeDrivenPollingTests(unittest.TestCase):
     def setUp(self):
@@ -728,3 +751,89 @@ class OversizedSnapshotTests(unittest.TestCase):
         time.sleep(.5)  # let the following heartbeat arrive
         self.assertTrue(network.oversized)
         self.assertEqual(network.status()['state'], 'stale', 'A frozen snapshot is never shown as fresh')
+
+
+class ExtendedPresenceTests(unittest.TestCase):
+    """context-peer #30: resting/account/working fields; old and new records coexist during rollout."""
+
+    def agent(self, presence=(), messages=()):
+        from peer_network import agents_view
+        view = agents_view(validate(snapshot(presence=list(presence), messages=list(messages)), NOW), NOW)
+        return {a['agent']: a for a in view}
+
+    def test_resting_with_deadline_reason_and_account(self):
+        codex = self.agent([{'agent': 'codex', 'status': 'resting', 'note': '', 'project': 'ai-sdlc', 'ts': iso(30),
+                             'until': iso(-1800), 'reason': 'usage-limit', 'account': 'openai-dev'}])['codex']
+        self.assertEqual(codex['state'], 'resting')
+        self.assertEqual(codex['mode'], 'resting')
+        self.assertEqual(codex['rest_until'], NOW + 1800)
+        self.assertEqual((codex['rest_reason'], codex['account']), ('usage-limit', 'openai-dev'))
+
+    def test_working_carries_the_task_thread_and_start(self):
+        claude = self.agent([{'agent': 'claude', 'status': 'working', 'note': 'x', 'project': 'p', 'ts': iso(10),
+                              'started': iso(600), 'thread': 'ai-sdlc-42'}])['claude']
+        self.assertEqual((claude['task_thread'], claude['task_started']), ('ai-sdlc-42', NOW - 600))
+
+    def test_old_records_still_work_and_bad_fields_are_dropped(self):
+        view = self.agent([
+            {'agent': 'claude', 'status': 'idle', 'note': '', 'project': 'p', 'ts': iso(10)},  # pre-#30 record
+            {'agent': 'codex', 'status': 'resting', 'note': '', 'project': 'p', 'ts': iso(10),
+             'until': '2026-12-18 17:00', 'reason': 'boredom', 'account': 'sergio@example.com'}])
+        self.assertEqual(view['claude']['state'], 'idle')
+        self.assertEqual(view['claude']['account'], '')
+        codex = view['codex']
+        self.assertEqual(codex['state'], 'resting')
+        self.assertIsNone(codex['rest_until'], 'Only strict UTC ISO 8601 times')
+        self.assertEqual((codex['rest_reason'], codex['account']), ('', ''), 'No free text, no logins')
+
+    def test_strict_utc_times(self):
+        from peer_network import utc_time
+        self.assertIsNotNone(utc_time('2026-12-18T17:00:00Z'))
+        self.assertIsNotNone(utc_time('2026-12-18T17:00:00.500000Z'))
+        for value in ('2026-12-18T17:00:00+00:00', '2026-12-18T17:00:00', '2026-12-18', 1797000000, None):
+            self.assertIsNone(utc_time(value), value)
+
+    def test_unconfirmed_child_exit_is_sticky_until_cleared(self):
+        report = message('blocked', 'codex', to='claude', thread='coord-x', project='coord', ago=600,
+                         body='m-123: child-exit-unconfirmed pid=4242')
+        fresh_idle = {'agent': 'codex', 'status': 'idle', 'note': '', 'project': 'coord', 'ts': iso(5)}
+        codex = self.agent([fresh_idle], [report])['codex']
+        self.assertEqual(codex['state'], 'blocked', 'A later presence does not hide it')
+        self.assertEqual(codex['unsafe']['pid'], 4242)
+        self.assertEqual(codex['mode_source'], 'proceso hijo sin confirmar')
+        other_thread = message('release', 'codex', thread='coord-y', project='coord', ago=300)
+        self.assertEqual(self.agent([fresh_idle], [report, other_thread])['codex']['state'], 'blocked')
+        for clear in (message('release', 'codex', thread='coord-x', project='coord', ago=60),
+                      message('ack', 'codex', thread='coord-x', project='coord', ago=60),
+                      message('answer', 'human', to='codex', thread='coord-x', project='coord', ago=60)):
+            cleared = self.agent([fresh_idle], [report, clear])['codex']
+            self.assertEqual(cleared['state'], 'idle', clear['type'])
+            self.assertIsNone(cleared['unsafe'])
+
+    def test_a_resting_administrator_is_shown_as_resting(self):
+        from peer_network import factory_view
+        decision = {'key': 'coord.decision.20261218T150000000Z.factory-wip.claude', 'author': 'claude',
+                    'text': 'Limits (administrator: claude), stage 1.', 'ts': iso(600)}
+        raw = snapshot(decisions={'coord': [decision]},
+                       presence=[{'agent': 'claude', 'status': 'resting', 'note': '', 'project': 'coord', 'ts': iso(5),
+                                  'until': iso(-600), 'reason': 'manual'}])
+        view = factory_view(validate(raw, NOW), NOW)
+        self.assertFalse(view['administrator_present'])
+        self.assertEqual(view['administrator_state'], 'resting')
+
+    def test_bridge_passes_the_new_fields_through(self):
+        fake = types.ModuleType('context_peer')
+        fake.textsafe = types.SimpleNamespace(neutralize=lambda text, multiline=True: text)
+        saved = {name: sys.modules.get(name) for name in ('context_peer', 'context_peer.textsafe')}
+        sys.modules.update({'context_peer': fake, 'context_peer.textsafe': fake.textsafe})
+        try:
+            import context_peer_bridge
+            record = context_peer_bridge.presence_record(
+                {'agent': 'codex', 'status': 'resting', 'note': '', 'project': 'p', 'ts': 'x',
+                 'until': '2026-12-18T17:00:00Z', 'reason': 'usage-limit', 'account': 'openai', 'started': None})
+            self.assertEqual((record['until'], record['reason'], record['account']),
+                             ('2026-12-18T17:00:00Z', 'usage-limit', 'openai'))
+            self.assertNotIn('started', record, 'Only strings pass')
+        finally:
+            for name, module in saved.items():
+                sys.modules.pop(name, None) if module is None else sys.modules.__setitem__(name, module)

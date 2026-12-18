@@ -115,10 +115,11 @@ def presence_record(entry):
     record = {'agent': clean(entry.get('agent'), 64, False), 'status': clean(entry.get('status'), 32, False),
               'project': clean(entry.get('project'), 64, False), 'note': clean(entry.get('note'), 200, False),
               'ts': clean(entry.get('ts'), 40, False)}
-    # Per-instance presence (requested from context-peer) adds these; passed through when present.
-    for key in ('host', 'instance'):
+    # Per-instance presence (context-peer #22) and rest/task presence (#30) add these;
+    # passed through when present, validated again by tiamos.
+    for key in ('host', 'instance', 'account', 'until', 'reason', 'started', 'thread'):
         if isinstance(entry.get(key), str):
-            record[key] = clean(entry[key], 64, False)
+            record[key] = clean(entry[key], 120 if key == 'thread' else 64, False)
     return record
 
 
