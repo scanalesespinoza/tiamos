@@ -18,6 +18,9 @@ class FakeCanvas:
     def create_text(self, *coords, **options):
         return self._create('text', coords, options)
 
+    def create_image(self, *coords, **options):
+        return self._create('image', coords, options)
+
     def coords(self, item, *coords):
         self.items[item]['coords'] = list(coords)
 
@@ -89,6 +92,22 @@ class CanvasPoolTests(unittest.TestCase):
     def test_other_attributes_reach_the_canvas(self):
         pool = CanvasPool(FakeCanvas())
         self.assertEqual(pool.winfo_width(), 640)
+
+
+class FreedImageTests(unittest.TestCase):
+    def test_hidden_image_items_drop_their_image(self):
+        canvas = FakeCanvas()
+        pool = CanvasPool(canvas)
+        pool.delete('all')
+        item = pool.create_image(1, 1, image='pyimage7')
+        pool.end()
+        pool.delete('all')
+        pool.end()  # the view freed pyimage7; Tk would fail re-resolving it on any later configure
+        self.assertEqual(canvas.items[item]['state'], 'hidden')
+        self.assertEqual(canvas.items[item]['image'], '')
+        pool.delete('all')
+        self.assertEqual(pool.create_image(2, 2, image='pyimage8'), item, 'Reused with the new image')
+        self.assertEqual(canvas.items[item]['image'], 'pyimage8')
 
 
 if __name__ == '__main__':

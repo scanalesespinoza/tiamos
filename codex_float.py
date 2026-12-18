@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import threading
+import traceback
 import time
 from window_focus import Windows, WindowSnapshot, FULL_SIZE, HALF_SIZE, avatar_size, dock_position, foreground_selection
 from cli_sessions import registrations, create_session, launch, thread_info
@@ -728,7 +729,23 @@ def serve():
     tick_number = 0
     last_status = [None, 0.0]
 
+    tick_failures = [0]
+
     def tick():
+        # The loop always reschedules itself: one failing step (a UI bug, a bad
+        # file) must never freeze every avatar and the observatory.
+        try:
+            if tick_step() is False:
+                return  # quitting
+        except Exception as error:  # noqa: BLE001
+            tick_failures[0] += 1
+            if tick_failures[0] in (1, 10, 100) or tick_failures[0] % 1000 == 0:
+                print(f'tiamos tick error #{tick_failures[0]}: {type(error).__name__}: {error}',
+                      file=sys.stderr, flush=True)
+                traceback.print_exc()
+        root.after(100, tick)
+
+    def tick_step():
         nonlocal last_error, tick_number, selected, pending, bind_request, focus_error, event_times, group_order
         if hasattr(hotkeys, 'poll'):
             hotkeys.poll()
@@ -739,7 +756,7 @@ def serve():
         if (STATE / 'stop').exists():
             (STATE / 'stop').unlink(missing_ok=True)
             quit_all()
-            return
+            return False
         while True:
             try:
                 action = hotkeys.events.get_nowait()
@@ -1004,7 +1021,6 @@ def serve():
                 atomic_json(STATE / 'status.json', status)
                 last_status[0], last_status[1] = comparable, status['heartbeat']
         tick_number += 1
-        root.after(100, tick)
 
     threading.Thread(target=worker, daemon=True).start()
     root.after(100, tick)
