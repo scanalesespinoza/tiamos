@@ -35,6 +35,8 @@ MAX_REFS = 8
 MAX_REF = 300
 MAX_THREADS = 200
 MAX_REREADS = 40
+MAX_DECISION = 8000  # plans and guidance are a few KB; read only when the log moves
+MAX_DECISION_TOTAL = 200_000  # characters of decision text per snapshot, across projects
 SOURCES = ('CPEER_MSG', 'KV_CPEER_PRESENCE', 'KV_CPEER_LOG')
 ACTIVE_INTERVAL = 10.0
 IDLE_INTERVALS = (30.0, 60.0, 120.0)
@@ -77,6 +79,36 @@ def message_record(env):
     if env.get('verdict'):
         record['verdict'] = clean(env.get('verdict'), 32, False)
     return record
+
+
+def newest_per_slug(items, limit=32):
+    """The newest decision per slug, in stream order (the library lists oldest first).
+
+    A plan written once must not fall out of view behind newer decisions of another slug.
+    Ordering follows the list (stream sequence), never the writer-chosen key timestamp.
+    """
+    newest = {}
+    for item in items:
+        key = item.get('key') if isinstance(item, dict) else None
+        if not isinstance(key, str):
+            continue
+        parts = key.split('.')
+        slug = parts[-2] if len(parts) >= 5 else key
+        newest.pop(slug, None)  # re-insert so dict order stays stream order
+        newest[slug] = {k: clean(v, MAX_DECISION if k == 'text' else 120, k == 'text')
+                        for k, v in item.items() if isinstance(v, str)}
+    return list(newest.values())[-limit:]
+
+
+def budget_decisions(decisions):
+    """Keep the snapshot bounded: truncate decision text beyond a total character budget."""
+    used = 0
+    for items in decisions.values():
+        for item in items:
+            room = max(0, MAX_DECISION_TOTAL - used)
+            if len(item.get('text', '')) > room:
+                item['text'] = item['text'][:room] + ('…' if room else '')
+            used += len(item.get('text', ''))
 
 
 def presence_record(entry):
@@ -197,12 +229,11 @@ class Reader:
                     if project in self.handoffs:
                         handoffs[project] = self.handoffs[project]
             try:
-                decisions[project] = [{k: clean(v, 400 if k == 'text' else 120, k == 'text')
-                                       for k, v in item.items() if isinstance(v, str)}
-                                      for item in (await peer.decision_list(project))[-20:]]
+                decisions[project] = newest_per_slug(await peer.decision_list(project))
             except Exception:  # noqa: BLE001
                 failed.add(project)
                 decisions[project] = self.decisions.get(project, [])
+        budget_decisions(decisions)
         self.handoffs, self.decisions, self.log_failed = handoffs, decisions, failed
         self.pending = threads_pending or bool(failed)
         return self._snapshot(presence, messages, counts, handoffs, decisions)

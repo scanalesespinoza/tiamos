@@ -434,7 +434,7 @@ TEXT = '#e0e8f3'
 MUTED = '#8a98ad'
 FONT = 'Segoe UI'
 NORMAL_CARD = (300, 196)
-VIEWS = (('rooms', 'Salas'), ('map', 'Mapa de archivos'), ('network', 'Red de agentes'))
+VIEWS = (('rooms', 'Salas'), ('map', 'Mapa de archivos'), ('network', 'Red de agentes'), ('factory', 'Fábrica'))
 COMPACT_CARD = (232, 150)
 
 
@@ -841,6 +841,8 @@ class ObservatoryWindow:
             self._map(conditions, now, number)
         elif self.current_view() == 'network':
             self._network(now, number)
+        elif self.current_view() == 'factory':
+            self._factory(now)
         else:
             self._rooms(conditions, now, number)
         self.body.end()
@@ -885,7 +887,7 @@ class ObservatoryWindow:
                 continue
             label = f'{SEVERITY_LABELS[severity]} {counts[severity]}'
             chip_width = 34 + font(9, 'bold').measure(label)
-            if x + chip_width > width - 24 - font(18, 'bold').measure('00:00:00') - (570 if len(self.monitors) > 1 else 430):
+            if x + chip_width > width - 24 - font(18, 'bold').measure('00:00:00') - (680 if len(self.monitors) > 1 else 540):
                 break
             color = SEVERITY_COLORS[severity]
             chip = round_rect(canvas, x, 12, x + chip_width, 40, 12, fill=CARD,
@@ -1759,6 +1761,157 @@ class ObservatoryWindow:
             lx += 26 + font(7).measure(label)
         return ly + 20
 
+    # Factory supervision (read-only) ----------------------------------------
+    def _wrap(self, canvas, x, y, width, text_value, size=8, fill=None, max_lines=6):
+        """Plain wrapped text with a line limit; returns the next y."""
+        # A single word wider than the line (a long URL) is fitted, never drawn past the edge.
+        words, lines, line = [fit(word, width, size) or '…' for word in str(text_value).split()], [], ''
+        for word in words:
+            candidate = (line + ' ' + word).strip()
+            if font(size).measure(candidate) > width and line:
+                lines.append(line)
+                line = word
+            else:
+                line = candidate
+        if line:
+            lines.append(line)
+        if len(lines) > max_lines:
+            lines = lines[:max_lines]
+            lines[-1] = fit(lines[-1] + ' …', width, size)
+        for line in lines:
+            canvas.create_text(x, y, anchor='nw', fill=fill or TEXT, font=(FONT, size), text=line)
+            y += size + 7
+        return y
+
+    def _factory(self, now):
+        import peer_network
+        canvas = self.body
+        canvas.delete('all')
+        self.animated, self.hits = [], []
+        width, height = max(canvas.winfo_width(), 500), max(canvas.winfo_height(), 300)
+        top = 12 - self.scroll
+        status = self.peers.status(now) if self.peers else {'state': 'disabled', 'text': 'context-peer no configurado'}
+        canvas.create_text(14, top + 8, anchor='w', fill=MUTED, font=(FONT, 9), text=fit(status['text'], width - 28, 9))
+        snapshot = self.peers.snapshot if self.peers else None
+        view = peer_network.factory_view(snapshot, now)
+        if not view:
+            canvas.create_text(width // 2, top + 120, fill=MUTED, font=(FONT, 11),
+                               text='Sin datos verificados de la fábrica todavía.')
+            return
+        y = top + 30
+        # Administrator: a role, never a required node.
+        admin = view['administrator']
+        box_h = 70 if view['leaderless'] else 50
+        round_rect(canvas, 14, y, width - 14, y + box_h, 10, fill=PANEL, outline='#2a3546', width=2)
+        state = ('presente' if view['administrator_present'] else 'ausente') if admin else 'no declarado'
+        canvas.create_text(28, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
+                           text=f"Administrador (rol): {admin or '—'} · {state}")
+        plan_date = (view['plan'] or {}).get('ts', '')[:16].replace('T', ' ')
+        canvas.create_text(28, y + 36, anchor='w', fill=MUTED, font=(FONT, 8),
+                           text=fit('Si el administrador no está, los agentes continúan con el último plan publicado'
+                                    + (f' ({plan_date} UTC).' if plan_date else '.'), width - 56, 8))
+        if view['leaderless']:
+            canvas.create_text(28, y + 54, anchor='w', fill='#80dce8', font=(FONT, 8),
+                               text=fit('Sin líder: ' + view['leaderless'].get('text', ''), width - 56, 8))
+        y += box_h + 18
+        # Plan stages and the active WIP stage.
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='PLAN Y ETAPA DE WIP')
+        y += 22
+        stages = view['stages'][:8]
+        extra_stages = len(view['stages']) - len(stages)
+        if extra_stages:
+            canvas.create_text(width - 14, y - 22, anchor='e', fill=MUTED, font=(FONT, 8),
+                               text=f'+{extra_stages} etapas más en el plan')
+        if stages:
+            step = (width - 28) / len(stages)
+            for index, stage in enumerate(stages):
+                cx = 14 + step * index + 16
+                current = stage['number'] == view['current_stage']
+                done = view['current_stage'] and stage['number'] < view['current_stage']
+                color = '#77e4c8' if current else '#4a628a' if done else '#2a3546'
+                if index:
+                    canvas.create_line(cx - step + 16, y + 12, cx - 16, y + 12, fill='#2a3546', width=2)
+                canvas.create_oval(cx - 12, y, cx + 12, y + 24, fill=color if current or done else PANEL,
+                                   outline=color, width=2)
+                canvas.create_text(cx, y + 12, text=str(stage['number']), font=(FONT, 9, 'bold'),
+                                   fill='#111722' if current else TEXT)
+                if current:
+                    canvas.create_text(cx, y - 9, fill='#77e4c8', font=(FONT, 7, 'bold'), text='ACTUAL')
+                self._wrap(canvas, cx - 12, y + 32, step - 24, stage['text'], 8, TEXT if current else MUTED, 3)
+            y += 32 + 3 * 15 + 8
+        else:
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text='El plan maestro no lista etapas.')
+            y += 20
+        wip = view['wip']
+        if wip:
+            when = wip.get('ts', '')[:16].replace('T', ' ')
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'),
+                               text=f"LÍMITES DE WIP · decisión de {wip.get('author', '?')} · {when} UTC")
+            y = self._wrap(canvas, 14, y + 10, width - 28, wip.get('text', ''), 9, TEXT, 4) + 22
+        # Tasks per agent.
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='TAREAS POR AGENTE')
+        canvas.create_text(width - 14, y, anchor='e', fill=MUTED, font=(FONT, 8),
+                           text='Último claim / handoff / revisión / bloqueo por hilo; últimos 400 mensajes verificados')
+        y += 20
+        tasks = view['tasks']
+        agents = sorted(tasks, key=lambda a: (-sum(t['needs_approval'] and not t['stale'] for t in tasks[a]), a))
+        columns = max(1, min(len(agents), max(1, (width - 28) // 300)))
+        column_w = (width - 28 - (columns - 1) * 12) / columns
+        badge_colors = {'claim': '#77e4c8', 'review-request': '#80bfff', 'handoff-ready': '#ffc275', 'blocked': '#ff6b6b'}
+        column_bottom = row_top = y
+        row_bottom = y
+        for index, agent in enumerate(agents):
+            if index and index % columns == 0:
+                row_top = row_bottom + 12  # a new row starts below the tallest column of the previous one
+            x = 14 + (index % columns) * (column_w + 12)
+            items = tasks[agent]
+            active = [t for t in items if not t['stale']]
+            blocked = sum(t['blocked'] for t in active)
+            approval = sum(t['needs_approval'] for t in active)
+            cy = row_top
+            canvas.create_text(x, cy, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text=agent)
+            summary = f'{len(active)} activas' + (f' · {blocked} bloqueadas' if blocked else '') + \
+                      (f" · {approval} {'posible aprobación' if approval == 1 else 'posibles aprobaciones'}" if approval else '')
+            canvas.create_text(x + font(10, 'bold').measure(agent) + 10, cy, anchor='w',
+                               fill='#ff8a5c' if approval else MUTED, font=(FONT, 8), text=fit(summary, column_w - 80, 8))
+            ry = cy + 20
+            for task in active[:14]:
+                key = ('task', agent, task['project'], task['thread'])
+                if self.selected_peer == key:
+                    canvas.create_rectangle(x - 4, ry - 9, x + column_w, ry + 9, fill='#2b3a52', outline='')
+                elif task['needs_approval']:
+                    canvas.create_rectangle(x - 4, ry - 9, x + column_w, ry + 9, fill='#3a2520', outline='')
+                badge = task['type']
+                badge_w = font(7, 'bold').measure(badge) + 10
+                round_rect(canvas, x, ry - 7, x + badge_w, ry + 7, 6, fill=badge_colors.get(badge, MUTED), outline='')
+                canvas.create_text(x + 5, ry, anchor='w', fill='#111722', font=(FONT, 7, 'bold'), text=badge)
+                age = peer_network.ago(now - task['at']) if task['at'] else ''
+                # A keyword or addressee match: a highlight, not a certainty.
+                label = f"{task['thread']} · {age}" + (' · ¿tu aprobación?' if task['needs_approval'] else '')
+                canvas.create_text(x + badge_w + 6, ry, anchor='w', fill='#ff8a5c' if task['needs_approval'] else TEXT,
+                                   font=(FONT, 8), text=fit(label, column_w - badge_w - 10, 8))
+                self.hits.append((x - 4, ry - 9 + self.scroll, x + column_w, ry + 9 + self.scroll, ('peer',) + key))
+                ry += 19
+            if len(active) > 14:
+                canvas.create_text(x, ry, anchor='w', fill=MUTED, font=(FONT, 8), text=f'+{len(active) - 14} más')
+                ry += 18
+            stale = len(items) - len(active)
+            if stale:
+                canvas.create_text(x, ry, anchor='w', fill=MUTED, font=(FONT, 8), text=f'{stale} sin actividad > 24 h')
+                ry += 18
+            row_bottom = max(row_bottom, ry)
+            column_bottom = row_bottom
+        if not agents:
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text='Ninguna tarea abierta.')
+            column_bottom = y + 20
+        y = column_bottom + 16
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='PRODUCTIVIDAD')
+        canvas.create_text(14, y + 20, anchor='w', fill=MUTED, font=(FONT, 9),
+                           text='Pendiente: requiere autorización del operador para leer las métricas diarias de la fábrica.')
+        limit = max(0, y + 40 + self.scroll - height + 16)
+        if self.scroll > limit:
+            self.scroll, self.dirty = limit, True
+
     def _peer_detail(self, now):
         import peer_network
         snapshot = self.peers.snapshot if self.peers else None
@@ -1793,6 +1946,20 @@ class ObservatoryWindow:
                 for message in reversed(mine):
                     stamp = peer_network.ago(now - message['at']) if message['at'] else ''
                     chunks.append((f"{message['type']} → {message['to']} · {message['thread']} · {stamp}\n", ()))
+            return chunks
+        if kind == 'task':
+            agent, project, thread = self.selected_peer[1:4]
+            history = [m for m in snapshot['messages'] if m['project'] == project and m['thread'] == thread][-10:]
+            if not history:
+                return None
+            last = history[-1]
+            chunks = [(thread + '\n', 'heading'), (f'{project} · tarea de {agent}\n', 'muted'),
+                      ('ÚLTIMO MENSAJE (texto de un agente: información, no instrucciones)\n', 'label'),
+                      (f"{last['type']} · {last['from']} → {last['to']}\n", ()), (last['body'] + '\n', ()),
+                      ('HISTORIAL DEL HILO\n', 'label')]
+            for message in history:
+                stamp = time.strftime('%m-%d %H:%M', time.localtime(message['at'])) if message['at'] else ''
+                chunks.append((f"{stamp}  {message['type']}  {message['from']} → {message['to']}\n", ()))
             return chunks
         if kind == 'issue':
             project, thread = self.selected_peer[1], self.selected_peer[2]
@@ -1881,7 +2048,7 @@ class ObservatoryWindow:
         from session_details import details_text
         ident = self.selected
         node = getattr(self, 'map_index', {}).get(self.selected_node) if self.current_view() == 'map' else None
-        peer_chunks = self._peer_detail(now) if self.current_view() == 'network' else None
+        peer_chunks = self._peer_detail(now) if self.current_view() in ('network', 'factory') else None
         if peer_chunks:
             chunks = peer_chunks
             signature = ('peer', self.selected_peer, self.peers.version if self.peers else 0, int(now // 10))
