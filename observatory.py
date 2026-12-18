@@ -1796,8 +1796,10 @@ class ObservatoryWindow:
         snapshot = self.peers.snapshot if self.peers else None
         view = peer_network.factory_view(snapshot, now)
         if not view:
-            canvas.create_text(width // 2, top + 120, fill=MUTED, font=(FONT, 11),
+            canvas.create_text(width // 2, top + 60, fill=MUTED, font=(FONT, 11),
                                text='Sin datos verificados de la fábrica todavía.')
+            # Local metrics do not depend on the hub.
+            self._safe_productivity(canvas, top + 110, width, '')
             return
         y = top + 30
         # Administrator: a role, never a required node.
@@ -1906,10 +1908,19 @@ class ObservatoryWindow:
             canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text='Ninguna tarea abierta.')
             column_bottom = y + 20
         y = column_bottom + 16
-        y = self._productivity(canvas, y, width, (view['wip'] or {}).get('text', ''))
+        y = self._safe_productivity(canvas, y, width, (view['wip'] or {}).get('text', ''))
         limit = max(0, y + self.scroll - height + 16)
         if self.scroll > limit:
             self.scroll, self.dirty = limit, True
+
+    def _safe_productivity(self, canvas, y, width, wip_text):
+        """A metrics problem shows one line; it never hides the observatory."""
+        try:
+            return self._productivity(canvas, y, width, wip_text)
+        except Exception as error:  # noqa: BLE001 - external file contents
+            canvas.create_text(14, y + 22, anchor='w', fill=MUTED, font=(FONT, 9),
+                               text=f'Métricas de la fábrica no disponibles ({type(error).__name__}).')
+            return y + 44
 
     def _productivity(self, canvas, y, width, wip_text):
         """Daily factory metrics from the local file (read-only) and the stage gate from the WIP decision."""
@@ -1935,7 +1946,7 @@ class ObservatoryWindow:
             ('Rendimiento ↑ vs día anterior', check['throughput']),
             (f"Carga {number(check['load_pct'])} %" + (f" < {number(check['load_limit'])} %" if check['load_limit'] is not None else ''),
              check['load']),
-            (f"RAM libre {number(check['mem_gib'], 1)} GiB" + (f" ≥ {number(check['memory_floor'], 0)}" if check['memory_floor'] is not None else ''),
+            (f"RAM libre {number(check['mem_gib'], 1)} GiB" + (f" ≥ {number(check['memory_floor'], 0 if float(check['memory_floor']).is_integer() else 1)}" if check['memory_floor'] is not None else ''),
              check['memory']),
             ('Auditoría/CI a la primera: sin dato', None),
         ]
@@ -1955,11 +1966,13 @@ class ObservatoryWindow:
         # One row per day, newest first, with a bar for merged factory PRs.
         rows = [factory_metrics.summarize(day) for day in days][::-1][:7]
         top = max([row['merged'] for row in rows] + [1])
-        columns = [('Día', 14), ('Fusionados (fábrica)', 110), ('Contribuidores', 330), ('Lead mediana / p90', 440),
+        columns = [('Día', 14), ('Fusionados (fábrica)', 110), ('Contribuidores', 330), ('Lead mediana / p90 máx.', 440),
                    ('Issues abiertos / cerrados', 590), ('Carga', 760), ('RAM libre', 830)]
-        for title, cx in columns:
+        for index, (title, cx) in enumerate(columns):
             if cx < width - 60:
-                canvas.create_text(cx, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'), text=title)
+                room = (columns[index + 1][1] if index + 1 < len(columns) else width) - cx - 8
+                canvas.create_text(cx, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'),
+                                   text=fit(title, room, 8, 'bold'))
         y += 18
         for row in rows:
             bar = int(90 * row['merged'] / top)

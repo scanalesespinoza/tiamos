@@ -124,5 +124,62 @@ class MetricsFileTests(unittest.TestCase):
         self.assertEqual(MetricsFile().path, self.path)
 
 
+class AuditRegressionTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.folder = Path(folder.name)
+
+    def test_huge_integers_are_dropped_not_raised(self):
+        data = (b'{"day":"2026-12-17","host":{"cpus":4,"load15":1' + b'0' * 400 + b'}, '
+                b'"repos":{"r":{"factory":{"merged":1' + b'0' * 400 + b'}}}}\n' + lines(DAY16))
+        days = parse(data)
+        self.assertEqual([d['day'] for d in days], ['2026-12-16', '2026-12-17'])
+        self.assertIsNone(days[1]['host']['load15'])
+        self.assertEqual(days[1]['repos']['r'], {})
+        self.assertEqual(parse(b'NaN\nInfinity\n[-Infinity]'), [])
+
+    @unittest.skipUnless(hasattr(os, 'mkfifo'), 'POSIX only')
+    def test_a_fifo_is_never_opened_for_blocking_reads(self):
+        path = self.folder / 'daily.jsonl'
+        os.mkfifo(path)
+        reader = MetricsFile(path)
+        self.assertEqual(reader.read(), [])
+        self.assertEqual(reader.state, 'unreadable')
+
+    def test_a_directory_is_unreadable(self):
+        reader = MetricsFile(self.folder)
+        reader.read()
+        self.assertEqual(reader.state, 'unreadable')
+
+    def test_impossible_and_future_dates_are_dropped(self):
+        import datetime
+        today = datetime.date(2026, 12, 18)
+        records = [dict(DAY16, day='2026-99-99'), dict(DAY16, day='9999-12-31'), dict(DAY16, day='2026-12-19'), DAY17]
+        self.assertEqual([d['day'] for d in parse(lines(*records), today)], ['2026-12-17', '2026-12-19'])
+
+    def test_a_gap_disables_the_throughput_comparison(self):
+        self.assertIsNone(gate(parse(lines(dict(DAY16, day='2026-12-10'), DAY17)), WIP)['throughput'])
+
+    def test_p90_ignores_repositories_without_merges(self):
+        day = dict(DAY17, repos={'a': {'factory': {'merged': 0, 'lead_h_p90': 99.0}},
+                                 'b': {'factory': {'merged': 2, 'lead_h_median': 1.0, 'lead_h_p90': 3.0}}})
+        self.assertEqual(summarize(parse(lines(day))[0])['lead_p90'], 3.0)
+
+    def test_repository_limit_counts_only_valid_entries(self):
+        repos = {f'../bad{i}': {} for i in range(20)}
+        repos.update({f'r{i}': {'factory': {'merged': 1}} for i in range(20)})
+        day = parse(lines(dict(DAY17, repos=repos)))[0]
+        self.assertEqual(len(day['repos']), factory_metrics.MAX_REPOS)
+
+    def test_a_line_starting_at_the_cut_is_kept(self):
+        path = self.folder / 'daily.jsonl'
+        body = lines(DAY17)
+        tail = body + b' ' * (factory_metrics.MAX_BYTES - len(body) - 1) + b'\n'  # exactly MAX_BYTES
+        path.write_bytes(b'junk\n' + tail)
+        self.assertEqual(path.stat().st_size - factory_metrics.MAX_BYTES, 5, 'The cut falls on the DAY17 line')
+        self.assertIn('2026-12-17', [d['day'] for d in MetricsFile(path).read()])
+
+
 if __name__ == '__main__':
     unittest.main()
