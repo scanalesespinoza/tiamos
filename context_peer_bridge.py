@@ -80,9 +80,14 @@ def message_record(env):
 
 
 def presence_record(entry):
-    return {'agent': clean(entry.get('agent'), 64, False), 'status': clean(entry.get('status'), 32, False),
-            'project': clean(entry.get('project'), 64, False), 'note': clean(entry.get('note'), 200, False),
-            'ts': clean(entry.get('ts'), 40, False)}
+    record = {'agent': clean(entry.get('agent'), 64, False), 'status': clean(entry.get('status'), 32, False),
+              'project': clean(entry.get('project'), 64, False), 'note': clean(entry.get('note'), 200, False),
+              'ts': clean(entry.get('ts'), 40, False)}
+    # Per-instance presence (requested from context-peer) adds these; passed through when present.
+    for key in ('host', 'instance'):
+        if isinstance(entry.get(key), str):
+            record[key] = clean(entry[key], 64, False)
+    return record
 
 
 class Reader:
