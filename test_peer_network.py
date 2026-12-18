@@ -352,3 +352,51 @@ class HostsAndActivityTests(unittest.TestCase):
         self.assertEqual(agents['codex']['hosts'], ['wsl-box'], 'The older instance beyond the cap is dropped')
         self.assertEqual(agents['claude']['hosts'], [], 'An invalid host label is not shown')
         self.assertEqual(agents['claude']['instances'], 1)
+
+
+class AuditFindingsTests(unittest.TestCase):
+    def agents(self, entries, messages=()):
+        return {a['agent']: a for a in agents_view(validate(snapshot(presence=entries, messages=list(messages)), NOW), NOW)}
+
+    def test_counts_are_per_host_not_per_agent(self):
+        entries = [{'agent': 'codex', 'instance': f'{i:08x}', 'host': 'wsl', 'status': 'listening', 'ts': iso(10 + i)}
+                   for i in range(3)]
+        entries.append({'agent': 'codex', 'instance': 'abcdef01', 'host': 'laptop', 'status': 'working', 'ts': iso(5)})
+        codex = self.agents(entries)['codex']
+        self.assertEqual(codex['instances'], 4)
+        self.assertEqual(codex['host_counts'], {'wsl': 3, 'laptop': 1})
+
+    def test_host_and_instance_must_match_the_agreed_form(self):
+        entries = [{'agent': 'codex', 'instance': 'abcdef01', 'host': 'h' * 33, 'status': 'idle', 'ts': iso(5)},
+                   {'agent': 'codex', 'instance': 'ABCDEF02', 'host': 'ok', 'status': 'idle', 'ts': iso(6)},
+                   {'agent': 'codex', 'instance': '*', 'host': '*', 'status': 'idle', 'ts': iso(7)},
+                   {'agent': 'codex', 'instance': 'abcdef03', 'host': 'hóst', 'status': 'idle', 'ts': iso(8)}]
+        codex = self.agents(entries)['codex']
+        self.assertEqual(codex['instances'], 2, 'Only 8-lowercase-hex instance ids count')
+        self.assertEqual(codex['host_counts'], {}, 'Over-long, wildcard and non-ASCII host labels are not shown')
+
+    def test_duplicate_instance_entries_cannot_evict_a_real_instance(self):
+        entries = [{'agent': 'codex', 'instance': 'aaaaaaaa', 'host': 'h1', 'status': 'idle', 'ts': iso(5 + i)}
+                   for i in range(20)]
+        entries.append({'agent': 'codex', 'instance': 'bbbbbbbb', 'host': 'h2', 'status': 'idle', 'ts': iso(100)})
+        self.assertEqual(self.agents(entries)['codex']['host_counts'], {'h1': 1, 'h2': 1})
+
+    def test_future_timestamps_are_not_fresh(self):
+        entries = [{'agent': 'codex', 'status': 'working', 'ts': iso(-365 * 86400)},
+                   {'agent': 'codex', 'instance': 'abcdef01', 'status': 'listening', 'ts': iso(30)}]
+        codex = self.agents(entries, [message('note', 'codex', ago=-3600)])['codex']
+        self.assertEqual(codex['state'], 'listening', 'A year-ahead entry does not pin "working"')
+        self.assertEqual(codex['mode'], 'waiting')
+
+    def test_blocked_wins_over_working_and_idle_is_neutral(self):
+        entries = [{'agent': 'codex', 'instance': 'abcdef01', 'status': 'working', 'ts': iso(5)},
+                   {'agent': 'codex', 'instance': 'abcdef02', 'status': 'blocked', 'note': 'CI', 'ts': iso(6)}]
+        self.assertEqual(self.agents(entries)['codex']['state'], 'blocked')
+        idle = self.agents([{'agent': 'claude', 'status': 'idle', 'ts': iso(5)}])['claude']
+        self.assertEqual(idle['mode'], 'idle', 'Idle presence is not "waiting for messages"')
+
+    def test_closed_cli_is_not_counted_while_observation_is_unavailable(self):
+        from peer_network import local_instances
+        counts = local_instances([{'provider': 'claude', 'state': 'sleeping', 'unavailable': True,
+                                   'terminal': {'live': False}, 'activity': {}}])
+        self.assertEqual(counts, {})

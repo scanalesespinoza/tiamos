@@ -493,6 +493,7 @@ class ObservatoryWindow:
         self.peers = peers
         self.selected_peer = None
         self.spotlight_id = None
+        self.spinners, self.waiting_dots = [], []
         self.root, self.entries = root, entries
         self.settings = dict(settings or {}) if isinstance(settings, dict) else {}
         self.save_settings = save_settings
@@ -585,7 +586,7 @@ class ObservatoryWindow:
             self.window.withdraw()
             # Sprites are rebuilt on demand; a closed observatory holds none.
             self.sprites.clear()
-            self.animated, self.pulsing = [], []
+            self.animated, self.pulsing, self.spinners, self.waiting_dots = [], [], [], []
             self.dirty = True
             self.on_visibility(False)
         return 'break'
@@ -1597,7 +1598,7 @@ class ObservatoryWindow:
             canvas.create_oval(x + 22, y + 12, x + 62, y + 52, fill='#2b3a52', outline=accent, width=2)
             canvas.create_text(x + 42, y + 32, text='H', fill=TEXT, font=(FONT, 14, 'bold'))
         canvas.create_text(x + 88, y + 16, anchor='w', fill=TEXT, font=(FONT, 11, 'bold'),
-                           text=fit(agent['agent'], width - 96, 11, 'bold'))
+                           text=fit(agent['agent'], width - 130, 11, 'bold'))
         tag = 'humano' if agent['human'] else 'remoto'
         tag_w = font(7, 'bold').measure(tag) + 12
         round_rect(canvas, x + 88, y + 28, x + 88 + tag_w, y + 42, 7, fill='#2b3a52', outline='')
@@ -1607,27 +1608,26 @@ class ObservatoryWindow:
         round_rect(canvas, x + 88, y + 46, x + 88 + pill_w, y + 62, 8, fill=color, outline='')
         canvas.create_text(x + 95, y + 54, anchor='w', fill='#111722', font=(FONT, 8, 'bold'), text=pill)
         lines = []
+        indicator = self._activity_indicator(agent, x + width - 24, y + 20)
+        if indicator:
+            label, color = indicator
+            source = agent.get('mode_source')
+            lines.append(('● ' + label + (f' ({source})' if source else ''), color))
+        if agent['instances']:
+            # Hosts are declared by each instance, not attested by the hub.
+            per_host = ', '.join(f'{host} ×{count}' for host, count in sorted(agent['host_counts'].items()))
+            lines.append((f"{agent['instances']} {'instancia' if agent['instances'] == 1 else 'instancias'}"
+                          + (f' · declarado: {per_host}' if per_host else ' · equipo no informado'), TEXT))
+        elif not agent['human']:
+            lines.append(('equipo: no informado por el hub', MUTED))
         if agent['project']:
             lines.append(('▸ ' + agent['project'], TEXT))
         if agent['note']:
             lines.append(('“' + agent['note'] + '”', TEXT))
         message = agent['last_message']
-        if agent['presence_at'] and agent['state'] not in ('offline', 'messaging', 'unknown'):
-            lines.append(('presencia ' + peer_network.ago(now - agent['presence_at']), MUTED))
         if message:
             lines.append((f"último: {message['type']} · {peer_network.ago(now - message['at']) if message['at'] else ''}",
                           MUTED))
-        if agent['instances']:
-            # The host is declared by each instance, not attested by the hub.
-            where = ('equipo declarado: ' + ', '.join(agent['hosts'])) if agent['hosts'] else 'equipo no informado'
-            lines.insert(0, (f"{agent['instances']} {'instancia' if agent['instances'] == 1 else 'instancias'} · {where}", TEXT))
-        elif not agent['human']:
-            lines.append(('equipo: no informado por el hub', MUTED))
-        indicator = self._activity_indicator(agent, x + width - 24, y + 20)
-        if indicator:
-            label, color = indicator
-            source = agent.get('mode_source')
-            lines.insert(0, ('● ' + label + (f' ({source})' if source else ''), color))
         for index, (line, fill) in enumerate(lines[:5]):
             canvas.create_text(x + 12, y + 76 + index * 15, anchor='w', fill=fill, font=(FONT, 8),
                                text=fit(line, width - 24, 8))
@@ -1651,6 +1651,10 @@ class ObservatoryWindow:
                     for i in range(3)]
             self.waiting_dots.append((canvas, dots, '#80bfff'))
             label, color = 'esperando mensajes', '#80bfff'
+        elif mode == 'review':
+            canvas.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, outline='#80bfff', width=2)
+            canvas.create_line(cx - 5, cy, cx - 1, cy + 5, cx + 6, cy - 5, fill='#80bfff', width=2)
+            label, color = 'esperando revisión', '#80bfff'
         elif mode == 'blocked':
             canvas.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, fill='#ff6b6b', outline='')
             canvas.create_line(cx - 6, cy, cx + 6, cy, fill='#111722', width=3)
@@ -1691,12 +1695,27 @@ class ObservatoryWindow:
         box_w = min(560, width - 28)
         rows = max(1, len(local))
         box_h = 34 + rows * 24
+        host_rows = {}
+        for agent in agents:
+            for host, count in agent.get('host_counts', {}).items():
+                host_rows.setdefault(host, []).append(f"{agent['agent']} ×{count}")
+        rx = 14 + box_w + 14
+        inner = width - 14 - rx - 28
+        shown = sorted(host_rows)[:6]
+        note = ('El hub de context-peer aún no informa en qué equipo corre cada agente ni '
+                'cuántas instancias tiene. Se mostrarán aquí cuando lo publique (solicitado).')
+        if rx + 220 <= width:
+            if host_rows:
+                remote_h = 40 + 20 * len(shown) + (16 if len(host_rows) > len(shown) else 0)
+            else:
+                remote_h = 44 + 14 * max(1, -(-font(8).measure(note) // max(1, inner)) + 1)
+            box_h = max(box_h, remote_h)  # both boxes share the taller height
         round_rect(canvas, 14, y, 14 + box_w, y + box_h, 10, fill=PANEL, outline='#77e4c8', width=2)
         canvas.create_text(28, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
                            text=fit(peer_network.local_host(), box_w - 200, 10, 'bold'))
         canvas.create_text(14 + box_w - 14, y + 16, anchor='e', fill=MUTED, font=(FONT, 8),
                            text='este equipo · observado por tiamos')
-        colors = {'working': '#77e4c8', 'input': '#ff8a5c', 'waiting': '#869bb2', 'unknown': '#3a4860'}
+        colors = {'working': '#77e4c8', 'input': '#ff8a5c', 'waiting': '#869bb2', 'unknown': '#a0a8b8'}
         row_y = y + 40
         if not local:
             canvas.create_text(28, row_y, anchor='w', fill=MUTED, font=(FONT, 9), text='Sin agentes corriendo ahora.')
@@ -1717,25 +1736,21 @@ class ObservatoryWindow:
             canvas.create_text(dot_x + 8, row_y, anchor='w', fill=MUTED, font=(FONT, 8),
                                text=fit(' · '.join(parts), 14 + box_w - dot_x - 20, 8))
             row_y += 24
-        remote_hosts = sorted({host for agent in agents for host in agent['hosts']})
-        rx = 14 + box_w + 14
         if rx + 220 <= width:
             round_rect(canvas, rx, y, width - 14, y + box_h, 10, fill=PANEL, outline='#2a3546', width=2)
-            if remote_hosts:
-                canvas.create_text(rx + 14, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
-                                   text='Equipos remotos (declarados por cada instancia)')
-                for index, host in enumerate(remote_hosts[:4]):
-                    members = [a for a in agents if host in a['hosts']]
+            canvas.create_text(rx + 14, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
+                               text='Equipos remotos (declarados por cada instancia)' if host_rows else 'Equipos remotos')
+            if host_rows:
+                for index, host in enumerate(shown):
                     canvas.create_text(rx + 14, y + 40 + index * 20, anchor='w', fill=TEXT, font=(FONT, 9),
-                                       text=fit(f"{host}: " + ', '.join(f"{a['agent']} ×{a['instances'] or 1}" for a in members),
-                                                width - rx - 40, 9))
+                                       text=fit(f'{host}: ' + ', '.join(host_rows[host]), inner, 9))
+                if len(host_rows) > len(shown):
+                    canvas.create_text(rx + 14, y + 40 + len(shown) * 20, anchor='w', fill=MUTED, font=(FONT, 8),
+                                       text=f'+{len(host_rows) - len(shown)} equipos más')
             else:
-                canvas.create_text(rx + 14, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='Equipos remotos')
-                canvas.create_text(rx + 14, y + 38, anchor='nw', fill=MUTED, font=(FONT, 8), width=width - rx - 40,
-                                   text='El hub de context-peer aún no informa en qué equipo corre cada agente ni '
-                                        'cuántas instancias tiene. Se mostrarán aquí cuando lo publique (solicitado).')
+                canvas.create_text(rx + 14, y + 36, anchor='nw', fill=MUTED, font=(FONT, 8), width=inner, text=note)
         legend = [('trabajando', colors['working'], True), ('espera tu respuesta', colors['input'], True),
-                  ('en espera', colors['waiting'], False)]
+                  ('en espera', colors['waiting'], False), ('sin estado', colors['unknown'], True)]
         lx = 28
         ly = y + box_h + 12
         for label, color, filled in legend:

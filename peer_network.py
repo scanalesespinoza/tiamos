@@ -31,7 +31,11 @@ PRESENCE_TTL = 15 * 60
 # 'listening' (blocked in a fetch, waiting for messages) comes with per-instance presence (context-peer #22).
 STATES = ('working', 'waiting-review', 'blocked', 'idle', 'listening')
 MAX_INSTANCES = 16
-STATE_PRIORITY = {'working': 0, 'blocked': 1, 'waiting-review': 2, 'listening': 3, 'idle': 4}
+# Blocked first: it usually needs attention, and a working sibling must not hide it.
+STATE_PRIORITY = {'blocked': 0, 'working': 1, 'waiting-review': 2, 'listening': 3, 'idle': 4}
+HOST = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$')  # ASCII only: no look-alike labels
+INSTANCE = re.compile(r'^[0-9a-f]{8}$')
+CLOCK_SKEW = 60
 MESSAGE_TYPES = ('claim', 'release', 'handoff-ready', 'review-request', 'review-result', 'question',
                  'answer', 'blocked', 'ack', 'note')
 VERDICTS = ('approve', 'changes-requested', 'comment')
@@ -82,8 +86,9 @@ def validate(raw, now=None):
                          'project': token(entry.get('project')), 'note': text(entry.get('note'), 200),
                          'at': parse_ts(entry.get('ts')),
                          # Optional per-instance fields (requested from context-peer); absent today.
-                         'host': token(entry.get('host'))[:32],
-                         'instance': token(entry.get('instance'))})
+                         'host': entry['host'] if isinstance(entry.get('host'), str) and HOST.match(entry['host']) else '',
+                         'instance': entry['instance'] if isinstance(entry.get('instance'), str)
+                         and INSTANCE.match(entry['instance']) else ''})
     messages = []
     for item in items('messages', list)[-400:]:
         if not isinstance(item, dict) or item.get('type') not in MESSAGE_TYPES or not token(item.get('from')):
@@ -128,15 +133,21 @@ def agents_view(snapshot, now=None):
     names = set(snapshot['agents']) | {p['agent'] for p in snapshot['presence']} | \
         {m['from'] for m in snapshot['messages']}
     names.discard(snapshot.get('identity'))
+    def fresh(at):
+        # A timestamp from the future is not fresh: it would pin a state for as long as it lies.
+        return bool(at) and -CLOCK_SKEW <= now - at <= PRESENCE_TTL
+
     presence = {}
     instances = {}
     for entry in sorted(snapshot['presence'], key=lambda e: -(e['at'] or 0)):
-        fresh_entry = entry['at'] and now - entry['at'] <= PRESENCE_TTL
-        if fresh_entry and entry['instance'] and len(instances.get(entry['agent'], [])) < MAX_INSTANCES:
-            instances.setdefault(entry['agent'], []).append(entry)
+        fresh_entry = fresh(entry['at'])
+        known = instances.setdefault(entry['agent'], {}) if entry['instance'] else {}
+        # Distinct instance ids, newest first, capped: duplicates cannot evict a real instance.
+        if fresh_entry and entry['instance'] and entry['instance'] not in known and len(known) < MAX_INSTANCES:
+            known[entry['instance']] = entry
         current = presence.get(entry['agent'])
         # The agent shows its most active fresh entry: any instance working means working.
-        if current is None or (fresh_entry and (not (current['at'] and now - current['at'] <= PRESENCE_TTL)
+        if current is None or (fresh_entry and (not fresh(current['at'])
                                                 or STATE_PRIORITY[entry['status']] < STATE_PRIORITY[current['status']])):
             presence[entry['agent']] = entry
     last = {}
@@ -145,21 +156,25 @@ def agents_view(snapshot, now=None):
     agents = []
     for name in names:
         entry, message = presence.get(name), last.get(name)
-        fresh = entry and entry['at'] and now - entry['at'] <= PRESENCE_TTL
+        live_presence = entry and fresh(entry['at'])
         # Without fresh presence, a recent verified message still proves activity.
-        recent = message and message['at'] and now - message['at'] <= PRESENCE_TTL
-        state = entry['status'] if fresh else 'messaging' if recent else 'offline' if message or entry else 'unknown'
-        live = instances.get(name, [])
-        hosts = sorted({entry['host'] for entry in live if entry['host']})
-        sent = [m['at'] for m in snapshot['messages'] if m['from'] == name and m['at']]
+        recent = message and fresh(message['at'])
+        state = entry['status'] if live_presence else 'messaging' if recent else 'offline' if message or entry else 'unknown'
+        live = list(instances.get(name, {}).values())
+        host_counts = {}
+        for item in live:
+            if item['host']:
+                host_counts[item['host']] = host_counts.get(item['host'], 0) + 1
+        hosts = sorted(host_counts)
+        sent = [m['at'] for m in snapshot['messages'] if m['from'] == name and m['at'] and m['at'] <= now + CLOCK_SKEW]
         mode, source = activity_mode(state, max(sent, default=None), now)
         agents.append({'agent': name, 'human': name == 'human', 'state': state,
                        'mode': mode, 'mode_source': source,
                        # Instances and hosts are known only when presence carries them per instance.
-                       'instances': len({e['instance'] for e in live if e['instance']}) or None,
-                       'hosts': hosts,
+                       'instances': len(live) or None,
+                       'hosts': hosts, 'host_counts': host_counts,
                        'project': (entry or {}).get('project') or (message or {}).get('project', ''),
-                       'note': entry['note'] if fresh else '',
+                       'note': entry['note'] if live_presence else '',
                        'presence_at': entry['at'] if entry else None,
                        'last_message': message, 'last_at': max(filter(None, [(entry or {}).get('at'),
                                                                           (message or {}).get('at')]), default=None)})
@@ -180,8 +195,12 @@ def activity_mode(state, last_sent, now):
     """
     if state == 'working':
         return 'working', 'presencia'
-    if state in ('waiting-review', 'idle', 'listening'):
+    if state == 'listening':  # only this presence state means blocked in a fetch for messages
         return 'waiting', 'presencia'
+    if state == 'waiting-review':
+        return 'review', 'presencia'
+    if state == 'idle':
+        return 'idle', 'presencia'
     if state == 'blocked':
         return 'blocked', 'presencia'
     if last_sent and now - last_sent <= WORKING_WINDOW:
@@ -223,6 +242,9 @@ def local_instances(chats):
     from session_status import status_code
     providers = {}
     for chat in chats:
+        # A closed CLI is not running, even while observation is unavailable.
+        if (chat.get('terminal') or {}).get('live') is False:
+            continue
         code = status_code(chat)
         if code == 'closed':
             continue
