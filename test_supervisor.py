@@ -79,6 +79,15 @@ class PendingTests(unittest.TestCase):
                          message('blocked', 'antigravity', to='human', thread='b', seq=100)], now=NOW)
         self.assertEqual([i['thread'] for i in items], ['b', 'a'])
 
+    def test_later_activity_is_reported_but_never_closes(self):
+        request = message('blocked', 'antigravity', to='human', thread='ai-sdlc-1284', project='ai-sdlc', seq=100)
+        handoff = message('handoff-ready', 'claude', to='codex', thread='ai-sdlc-1284', project='ai-sdlc', seq=105)
+        earlier = message('note', 'claude', thread='ai-sdlc-1284', project='ai-sdlc', seq=90)
+        item = pending([earlier, request, handoff], now=NOW)[0]
+        self.assertIsNone(item['resolved_by'])
+        self.assertEqual((item['later'], item['later_last']), (1, {'type': 'handoff-ready', 'from': 'claude'}))
+        self.assertEqual(pending([request], now=NOW)[0]['later'], 0)
+
     def test_only_github_issue_or_pr_links_are_offered(self):
         item = pending([message('blocked', 'codex', to='human', refs=[
             'https://github.com/os-santiago/ai-sdlc/pull/1442', 'javascript:alert(1)',
