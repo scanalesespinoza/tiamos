@@ -18,11 +18,21 @@ class FakeCanvas:
     def create_text(self, *coords, **options):
         return self._create('text', coords, options)
 
+    def create_image(self, *coords, **options):
+        return self._create('image', coords, options)
+
     def coords(self, item, *coords):
         self.items[item]['coords'] = list(coords)
 
+    freed = ()
+
     def itemconfigure(self, item, **options):
-        self.items[item].update(options)
+        current = self.items[item]
+        if 'image' in options and current['kind'] != 'image':
+            raise ValueError('unknown option "-image"')
+        if current['kind'] == 'image' and options.get('image', current.get('image')) in self.freed:
+            raise ValueError(f'image "{current.get("image")}" does not exist')
+        current.update(options)
 
     def tag_raise(self, item):
         self.raised.append(item)
@@ -89,6 +99,37 @@ class CanvasPoolTests(unittest.TestCase):
     def test_other_attributes_reach_the_canvas(self):
         pool = CanvasPool(FakeCanvas())
         self.assertEqual(pool.winfo_width(), 640)
+
+
+class FreedImageTests(unittest.TestCase):
+    def test_hidden_image_items_drop_their_image(self):
+        canvas = FakeCanvas()
+        pool = CanvasPool(canvas)
+        pool.delete('all')
+        item = pool.create_image(1, 1, image='pyimage7')
+        pool.end()
+        pool.delete('all')
+        canvas.freed = {'pyimage7'}  # the view dropped its frames
+        pool.end()  # would raise in Tk if the hidden item kept pyimage7
+        self.assertEqual(canvas.items[item]['state'], 'hidden')
+        self.assertEqual(canvas.items[item]['image'], '')
+        pool.delete('all')
+        self.assertEqual(pool.create_image(2, 2, image='pyimage8'), item, 'Reused with the new image')
+        self.assertEqual(canvas.items[item]['image'], 'pyimage8')
+
+    def test_other_kinds_never_receive_an_image_option(self):
+        canvas = FakeCanvas()
+        pool = CanvasPool(canvas)
+        pool.delete('all')
+        pool.create_rectangle(0, 0, 1, 1, fill='red')
+        pool.create_image(1, 1, image='a', anchor='nw')
+        pool.end()
+        pool.delete('all')
+        canvas.freed = {'a'}
+        pool.end()
+        pool.delete('all')
+        pool.create_image(3, 3, image='b', anchor='nw')  # reuse with extra options after a free
+        pool.end()
 
 
 if __name__ == '__main__':
