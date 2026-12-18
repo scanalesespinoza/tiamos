@@ -44,10 +44,13 @@ STATE_PRIORITY = {'blocked': 0, 'working': 1, 'waiting-review': 2, 'listening': 
 # context-peer's public provider label: never a login, account id or secret.
 ACCOUNT = re.compile(r'^(?:openai|google|qwen|local|anthropic)(?:-[a-z][a-z0-9-]{0,11})?$', re.A)
 # Extended presence times are UTC ISO 8601 exactly as context-peer writes them.
-UTC_TIME = re.compile(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$', re.A)
+UTC_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?Z', re.A)
 REST_REASONS = ('usage-limit', 'manual')
 # A worker that could not confirm its child stopped posts this; the agent stays blocked until cleared.
-UNSAFE_EXIT = re.compile(r'\bchild-exit-unconfirmed pid=(\d{1,10})\b', re.A)
+# The whole body, exactly as context-peer's guard_child writes it: "<message uuid>: child-exit-unconfirmed pid=N".
+UNSAFE_EXIT = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+                         r': child-exit-unconfirmed pid=([1-9][0-9]{0,9})', re.A)
+MAX_UNSAFE = 64
 HOST = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$')  # ASCII only: no look-alike labels
 INSTANCE = re.compile(r'^[0-9a-f]{8}$')
 CLOCK_SKEW = 60
@@ -83,8 +86,18 @@ def parse_ts(value):
 
 
 def utc_time(value):
-    """A timestamp from a strict UTC ISO 8601 value (extended presence fields), else None."""
-    return parse_ts(value) if isinstance(value, str) and UTC_TIME.match(value) else None
+    """A timestamp from a UTC ISO 8601 value exactly as context-peer writes it, else None.
+
+    Like upstream's valid_time: the value must round-trip through isoformat (no
+    fraction, or exactly six digits that are not all zero).
+    """
+    if not isinstance(value, str) or not UTC_TIME.fullmatch(value):
+        return None
+    try:
+        moment = dt.datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+    return moment.timestamp() if moment.isoformat().replace('+00:00', 'Z') == value else None
 
 
 def validate(raw, now=None):
@@ -109,12 +122,12 @@ def validate(raw, now=None):
                          'project': token(entry.get('project')), 'note': text(entry.get('note'), 200),
                          'at': parse_ts(entry.get('ts')),
                          # Optional per-instance fields (requested from context-peer); absent today.
-                         'host': entry['host'] if isinstance(entry.get('host'), str) and HOST.match(entry['host']) else '',
+                         'host': entry['host'] if isinstance(entry.get('host'), str) and HOST.fullmatch(entry['host']) else '',
                          'instance': entry['instance'] if isinstance(entry.get('instance'), str)
-                         and INSTANCE.match(entry['instance']) else '',
+                         and INSTANCE.fullmatch(entry['instance']) else '',
                          # Extended presence (context-peer #30); absent in older records.
                          'account': entry['account'] if isinstance(entry.get('account'), str)
-                         and ACCOUNT.match(entry['account']) else '',
+                         and ACCOUNT.fullmatch(entry['account']) else '',
                          'until': utc_time(entry.get('until')) if status == 'resting' else None,
                          'reason': entry['reason'] if status == 'resting' and entry.get('reason') in REST_REASONS else '',
                          'started': utc_time(entry.get('started')) if status == 'working' else None,
@@ -183,7 +196,7 @@ def agents_view(snapshot, now=None):
     last = {}
     for message in snapshot['messages']:
         last[message['from']] = message
-    unsafe = unsafe_exits(snapshot['messages'])
+    unsafe = unsafe_exits(snapshot)
     agents = []
     for name in names:
         entry, message = presence.get(name), last.get(name)
@@ -226,31 +239,51 @@ def agents_view(snapshot, now=None):
 
 WORKING_WINDOW = 5 * 60
 UNSAFE_CLEARS = ('release', 'ack')
+HUMAN_CLEARS = ('answer', 'release', 'ack')
 
 
-def unsafe_exits(messages):
-    """Agents whose worker reported an unconfirmed child exit, not yet cleared.
+def open_unsafe(messages, carried=()):
+    """Unconfirmed child exits still open, as report dicts (bounded).
 
-    The report is a signed ``blocked`` message whose body carries
-    ``child-exit-unconfirmed pid=N``. It stays until a later message on the same
-    thread clears it: a release or ack from that agent, or an answer from the human.
+    A report is a signed ``blocked`` whose whole body is context-peer's
+    ``<uuid>: child-exit-unconfirmed pid=N``. It stays open until a later
+    message on the same thread, in hub order (``seq``), clears it: a release or
+    ack from the reporting agent, or an answer, release or ack from the human
+    addressed to that agent or replying to the report. Presence never clears it.
+    ``carried`` holds reports from earlier snapshots, so a report that left the
+    newest-messages window stays open until it is actually cleared.
     """
-    open_reports = {}
-    for message in sorted(messages, key=lambda m: (m['at'] or 0, m['seq'])):
-        key = (message['project'], message['thread'])
-        match = UNSAFE_EXIT.search(message['body']) if message['type'] == 'blocked' else None
+    reports = {(r['agent'], r['project'], r['thread']): dict(r) for r in carried}
+    for message in sorted(messages, key=lambda m: m['seq']):
+        match = UNSAFE_EXIT.fullmatch(message['body']) if message['type'] == 'blocked' else None
         if match:
-            open_reports[(message['from'], key)] = {'pid': int(match.group(1)), 'at': message['at'],
-                                                    'project': message['project'], 'thread': message['thread']}
-        elif message['type'] in UNSAFE_CLEARS:
-            open_reports.pop((message['from'], key), None)
-        elif message['type'] == 'answer' and message['from'] == 'human':
-            for report in [r for r in open_reports if r[1] == key]:
-                open_reports.pop(report)
+            key = (message['from'], message['project'], message['thread'])
+            if key not in reports or message['seq'] >= reports[key]['seq']:
+                reports[key] = {'agent': message['from'], 'project': message['project'], 'thread': message['thread'],
+                                'pid': int(match.group(1)), 'at': message['at'], 'seq': message['seq'],
+                                'id': message['id']}
+            continue
+        for key, report in list(reports.items()):
+            if (report['project'], report['thread']) != (message['project'], message['thread']) \
+                    or message['seq'] <= report['seq']:
+                continue
+            own = message['from'] == report['agent'] and message['type'] in UNSAFE_CLEARS
+            human = message['from'] == 'human' and message['type'] in HUMAN_CLEARS and \
+                (message['to'] == report['agent'] or message['reply_to'] == report['id'])
+            if own or human:
+                del reports[key]
+    return sorted(reports.values(), key=lambda r: -r['seq'])[:MAX_UNSAFE]
+
+
+def unsafe_exits(snapshot):
+    """The newest open unconfirmed child exit per agent."""
+    reports = snapshot.get('unsafe_open')
+    if reports is None:
+        reports = open_unsafe(snapshot['messages'])
     result = {}
-    for (agent, _key), report in open_reports.items():
-        if agent not in result or (report['at'] or 0) > (result[agent]['at'] or 0):
-            result[agent] = report
+    for report in reports:
+        if report['agent'] not in result or report['seq'] > result[report['agent']]['seq']:
+            result[report['agent']] = report
     return result
 
 
@@ -480,6 +513,9 @@ class PeerNetwork:
                 continue
             with self.lock:
                 if snapshot['status'] == 'ok':
+                    # Open unsafe reports survive the newest-messages window until they are cleared.
+                    snapshot['unsafe_open'] = open_unsafe(snapshot['messages'],
+                                                          (self.snapshot or {}).get('unsafe_open') or ())
                     self.last_ok, self.snapshot, self.error = snapshot['received'], snapshot, None
                     self.oversized = False
                     delivered = True

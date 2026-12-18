@@ -51,10 +51,31 @@ def bundle_role(path):
     return manifest.get('role') if isinstance(manifest, dict) else None
 
 
+def pinned_commit(package):
+    """The commit a git+https requirement pins, or None."""
+    _, _, ref = package.rpartition('@')
+    return ref if len(ref) == 40 and all(c in '0123456789abcdef' for c in ref) else None
+
+
+def installed_commit():
+    """The commit pip recorded for the installed context-peer (PEP 610 direct_url.json), or None."""
+    script = ("import importlib.metadata as m, json\n"
+              "info = json.loads(m.distribution('context-peer').read_text('direct_url.json') or '{}')\n"
+              "print(info.get('vcs_info', {}).get('commit_id', ''))")
+    result = subprocess.run([str(VENV / 'bin/python'), '-I', '-c', script], capture_output=True, text=True)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
 def install_client(package):
     print('Installing the pinned context-peer client')
-    subprocess.run([str(VENV / 'bin/python'), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check',
-                    f'context-peer @ {package}'], check=True)
+    pip = [str(VENV / 'bin/python'), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check']
+    # The package version does not change between commits, so pip would keep an older
+    # commit: force the pinned one, then resolve dependencies normally.
+    subprocess.run(pip + ['--force-reinstall', '--no-deps', f'context-peer @ {package}'], check=True)
+    subprocess.run(pip + [f'context-peer @ {package}'], check=True)
+    expected, found = pinned_commit(package), installed_commit()
+    if expected and found != expected:
+        raise SystemExit(f'The installed client is at {found or "an unknown revision"}, not the pinned {expected}.')
 
 
 def main():
@@ -70,6 +91,8 @@ def main():
     if os.name != 'posix' or os.getuid() == 0:
         parser.error('Run as your desktop user (not root); context-peer clients are POSIX only.')
     if args.upgrade_client:
+        if args.bundle or args.bundle_sha256 or args.force or args.delete_bundle:
+            parser.error('--upgrade-client only updates the client; it takes no bundle options.')
         if not (VENV / 'bin/python').is_file() or not (CONFIG_DIR / 'config.toml').is_file():
             raise SystemExit('No existing installation to upgrade; install with --bundle first.')
         install_client(args.package)

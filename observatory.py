@@ -1609,11 +1609,13 @@ class ObservatoryWindow:
         round_rect(canvas, x + 88, y + 28, x + 88 + tag_w, y + 42, 7, fill='#2b3a52', outline='')
         canvas.create_text(x + 94, y + 35, anchor='w', fill='#80dce8', font=(FONT, 7, 'bold'), text=tag)
         if agent.get('account'):
-            # The provider label the agent publishes (validated: provider plus a short alias).
-            account_w = font(7, 'bold').measure(agent['account']) + 12
+            # The provider label the agent publishes (validated: provider plus a short alias),
+            # fitted so it never reaches the activity indicator.
+            account = fit(agent['account'], max(20, width - 52 - (100 + tag_w)), 7, 'bold')
+            account_w = font(7, 'bold').measure(account) + 12
             round_rect(canvas, x + 94 + tag_w, y + 28, x + 94 + tag_w + account_w, y + 42, 7, fill='#3b2f52', outline='')
             canvas.create_text(x + 100 + tag_w, y + 35, anchor='w', fill='#d3a0ff', font=(FONT, 7, 'bold'),
-                               text=agent['account'])
+                               text=account)
         pill = labels[agent['state']]
         pill_w = font(8, 'bold').measure(pill) + 14
         round_rect(canvas, x + 88, y + 46, x + 88 + pill_w, y + 62, 8, fill=color, outline='')
@@ -1626,12 +1628,13 @@ class ObservatoryWindow:
             lines.append(('● ' + label + (f' ({source})' if source else ''), color))
         if agent.get('unsafe'):
             unsafe = agent['unsafe']
-            lines.append((f"pid {unsafe['pid']} sin salida confirmada · {unsafe['thread']}", '#ff6b6b'))
+            lines.append((f"pid {unsafe['pid']} sin salida confirmada" + (f" · {unsafe['thread']}" if unsafe['thread'] else ''),
+                          '#ff6b6b'))
         if agent.get('rest_until') is not None:
             reason = {'usage-limit': 'límite de uso', 'manual': 'manual'}.get(agent['rest_reason'], '')
             remaining = agent['rest_until'] - now
             if remaining > 0:
-                left = peer_network.ago(remaining).replace('hace ', '')
+                left = 'menos de 1 min' if remaining < 60 else peer_network.ago(remaining).replace('hace ', '')
                 when = f"hasta {time.strftime('%H:%M', time.localtime(agent['rest_until']))} ({left})"
             else:
                 when = 'plazo vencido, probando'
@@ -1654,6 +1657,9 @@ class ObservatoryWindow:
         if message:
             lines.append((f"último: {message['type']} · {peer_network.ago(now - message['at']) if message['at'] else ''}",
                           MUTED))
+        if len(lines) > 5:
+            # The least informative line goes first when the card is full.
+            lines = [entry for entry in lines if entry[0] != 'equipo: no informado por el hub']
         for index, (line, fill) in enumerate(lines[:5]):
             canvas.create_text(x + 12, y + 76 + index * 15, anchor='w', fill=fill, font=(FONT, 8),
                                text=fit(line, width - 24, 8))

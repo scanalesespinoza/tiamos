@@ -329,6 +329,33 @@ class InstallerTests(unittest.TestCase):
             (Path(folder.name) / 'cfg/config.toml').write_text('role = "observer"\n')
             installer.main()
         self.assertEqual(calls, [installer.CONTEXT_PEER])
+        with patch.object(installer, 'VENV', Path(folder.name) / 'venv'), \
+             patch.object(installer, 'CONFIG_DIR', Path(folder.name) / 'cfg'), \
+             patch.object(installer, 'install_client', calls.append), \
+             patch('sys.argv', ['install', '--upgrade-client', '--bundle', 'b.tar', '--delete-bundle']), \
+             patch('sys.stderr'):
+            with self.assertRaises(SystemExit):
+                installer.main()
+        self.assertEqual(len(calls), 1, 'Bundle options are refused, never ignored')
+
+    def test_the_pinned_commit_is_verified_after_installing(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location('install_context_peer', Path(__file__).parent / 'scripts' / 'install_context_peer.py')
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        commit = installer.pinned_commit(installer.CONTEXT_PEER)
+        self.assertEqual(len(commit), 40)
+        self.assertIsNone(installer.pinned_commit('git+https://example/x@main'))
+        runs = []
+        with patch.object(installer.subprocess, 'run', lambda argv, **kw: runs.append(argv)), \
+             patch.object(installer, 'installed_commit', return_value='0' * 40):
+            with self.assertRaises(SystemExit):
+                installer.install_client(installer.CONTEXT_PEER)  # pip kept an older commit
+        self.assertIn('--force-reinstall', runs[0], 'Same-version commits need a forced reinstall')
+        with patch.object(installer.subprocess, 'run', lambda argv, **kw: None), \
+             patch.object(installer, 'installed_commit', return_value=commit):
+            installer.install_client(installer.CONTEXT_PEER)
 
 
 class ChangeDrivenPollingTests(unittest.TestCase):
@@ -790,25 +817,61 @@ class ExtendedPresenceTests(unittest.TestCase):
         from peer_network import utc_time
         self.assertIsNotNone(utc_time('2026-12-18T17:00:00Z'))
         self.assertIsNotNone(utc_time('2026-12-18T17:00:00.500000Z'))
-        for value in ('2026-12-18T17:00:00+00:00', '2026-12-18T17:00:00', '2026-12-18', 1797000000, None):
+        for value in ('2026-12-18T17:00:00+00:00', '2026-12-18T17:00:00', '2026-12-18', 1797000000, None,
+                      '2026-12-18T17:00:00.5Z', '2026-12-18T17:00:00.000000Z', '2026-12-18T17:00:00Z\n'):
             self.assertIsNone(utc_time(value), value)
 
+    REPORT_BODY = '0f8a5c2e-1b2c-4d3e-8f90-a1b2c3d4e5f6: child-exit-unconfirmed pid=4242'
+
+    def report(self, ago=600, seq=None):
+        return message('blocked', 'codex', to='claude', thread='coord-x', project='coord', ago=ago,
+                       body=self.REPORT_BODY, **({'seq': seq} if seq is not None else {}))
+
     def test_unconfirmed_child_exit_is_sticky_until_cleared(self):
-        report = message('blocked', 'codex', to='claude', thread='coord-x', project='coord', ago=600,
-                         body='m-123: child-exit-unconfirmed pid=4242')
+        report = self.report()
         fresh_idle = {'agent': 'codex', 'status': 'idle', 'note': '', 'project': 'coord', 'ts': iso(5)}
         codex = self.agent([fresh_idle], [report])['codex']
         self.assertEqual(codex['state'], 'blocked', 'A later presence does not hide it')
         self.assertEqual(codex['unsafe']['pid'], 4242)
         self.assertEqual(codex['mode_source'], 'proceso hijo sin confirmar')
-        other_thread = message('release', 'codex', thread='coord-y', project='coord', ago=300)
-        self.assertEqual(self.agent([fresh_idle], [report, other_thread])['codex']['state'], 'blocked')
+        not_clearing = [message('release', 'codex', thread='coord-y', project='coord', ago=300),
+                        message('answer', 'human', to='claude', thread='coord-x', project='coord', ago=60),
+                        message('release', 'antigravity', thread='coord-x', project='coord', ago=60)]
+        for other in not_clearing:
+            self.assertEqual(self.agent([fresh_idle], [report, other])['codex']['state'], 'blocked', other)
         for clear in (message('release', 'codex', thread='coord-x', project='coord', ago=60),
                       message('ack', 'codex', thread='coord-x', project='coord', ago=60),
-                      message('answer', 'human', to='codex', thread='coord-x', project='coord', ago=60)):
+                      message('answer', 'human', to='codex', thread='coord-x', project='coord', ago=60),
+                      message('answer', 'human', to='*', thread='coord-x', project='coord', ago=60,
+                              reply_to=report['id'])):
             cleared = self.agent([fresh_idle], [report, clear])['codex']
-            self.assertEqual(cleared['state'], 'idle', clear['type'])
+            self.assertEqual(cleared['state'], 'idle', clear)
             self.assertIsNone(cleared['unsafe'])
+
+    def test_only_the_exact_upstream_body_counts(self):
+        for body in ('fixed earlier child-exit-unconfirmed pid=99, all good',
+                     'task x for y: dead-lettered: child-exit-unconfirmed pid=7',
+                     self.REPORT_BODY + ' extra'):
+            blocked = message('blocked', 'codex', thread='coord-x', project='coord', body=body)
+            self.assertIsNone(self.agent([], [blocked])['codex']['unsafe'], body)
+
+    def test_hub_order_decides_not_the_sender_clock(self):
+        report = self.report(ago=100, seq=500)
+        # The human's clock runs behind: its answer claims an earlier time but came later in the hub.
+        late = message('answer', 'human', to='codex', thread='coord-x', project='coord', ago=150, seq=501)
+        self.assertIsNone(self.agent([], [report, late])['codex']['unsafe'])
+        early = message('answer', 'human', to='codex', thread='coord-x', project='coord', ago=50, seq=499)
+        self.assertIsNotNone(self.agent([], [report, early])['codex']['unsafe'])
+
+    def test_an_open_report_survives_the_message_window_until_cleared(self):
+        from peer_network import open_unsafe, agents_view
+        carried = open_unsafe(validate(snapshot(messages=[self.report(seq=10)]), NOW)['messages'])
+        later = validate(snapshot(messages=[message('note', 'claude', ago=5, seq=900)]), NOW)
+        later['unsafe_open'] = open_unsafe(later['messages'], carried)
+        codex = {a['agent']: a for a in agents_view(later, NOW)}['codex']
+        self.assertEqual(codex['state'], 'blocked', 'The report left the window but was never cleared')
+        clear = validate(snapshot(messages=[message('ack', 'codex', thread='coord-x', project='coord', seq=901)]), NOW)
+        self.assertEqual(open_unsafe(clear['messages'], later['unsafe_open']), [])
 
     def test_a_resting_administrator_is_shown_as_resting(self):
         from peer_network import factory_view
