@@ -63,8 +63,11 @@ class CanvasPool:
     def end(self):
         """Hide what this frame did not draw and restore its stacking order."""
         for key, pool in self.pools.items():
+            # Tk re-resolves an image item's image on every configure: a hidden
+            # item must drop its image, which the view may already have freed.
+            hidden = {'state': 'hidden', 'image': ''} if key[0] == 'image' else {'state': 'hidden'}
             for item in pool[self.used.get(key, 0):]:
-                self.canvas.itemconfigure(item, state='hidden')
+                self.canvas.itemconfigure(item, **hidden)
         if self.order != self.previous_order:
             for item in self.order:
                 self.canvas.tag_raise(item)
