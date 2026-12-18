@@ -7,6 +7,12 @@ validates every snapshot as untrusted input (types, sizes, characters) and
 derives what the observatory draws: participating agents, an activity feed and
 a per-issue status computed deterministically from protocol messages.
 Without configuration it does nothing at all.
+
+Source interface: tiamos depends only on the snapshot schema (version 1: presence, messages,
+handoffs, decisions, identity, role; or a heartbeat line) printed by a helper. The hub reader
+is one source; a reader of per-node signed logs (leaderless factory, context-peer #28) can
+replace it by printing the same schema, selected with TIAMOS_CPEER_BRIDGE. Views never assume
+a single central hub: hosts come from per-instance presence, and the administrator is a role.
 """
 from __future__ import annotations
 
@@ -24,7 +30,7 @@ import time
 HOME = Path.home()
 CONFIG = Path(os.environ.get('TIAMOS_CPEER_CONFIG') or HOME / '.config/tiamos/context-peer/config.toml')
 PYTHON = Path(os.environ.get('TIAMOS_CPEER_PYTHON') or HOME / '.local/share/tiamos/context-peer/venv/bin/python')
-BRIDGE = Path(__file__).resolve().parent / 'context_peer_bridge.py'
+BRIDGE = Path(os.environ.get('TIAMOS_CPEER_BRIDGE') or Path(__file__).resolve().parent / 'context_peer_bridge.py')
 MAX_LINE = 4 * 1024 * 1024
 # Above the helper's longest idle interval (120 s plus jitter): heartbeats keep data fresh.
 STALE_AFTER = 300
@@ -113,7 +119,7 @@ def validate(raw, now=None):
     decisions = {}
     for project, entries in items('decisions', dict).items():
         if token(project) and isinstance(entries, list):
-            decisions[token(project)] = [{k: text(v, 400 if k == 'text' else 120, k == 'text')
+            decisions[token(project)] = [{k: text(v, 8000 if k == 'text' else 120, k == 'text')
                                           for k, v in entry.items() if isinstance(v, str) and token(k)}
                                          for entry in entries[-20:] if isinstance(entry, dict)]
     return {'status': 'ok', 'received': now, 'identity': token(raw.get('identity'), '?'),
@@ -460,3 +466,89 @@ class PeerNetwork:
             self._stop(process)
         if self.supervisor:
             self.supervisor.join(timeout=5)
+
+
+# Factory supervision (read-only). Decisions are free text written by agents: only explicit,
+# fixed patterns are extracted ("Stage N", "administrator: X"); everything else is shown verbatim.
+DECISION_KEY = re.compile(r'^(?P<project>[\w-]+)\.decision\.(?P<stamp>\d{8}T\d{6,9}Z)\.(?P<slug>[a-z0-9-]+)\.(?P<author>[\w-]+)$')
+STAGE_LINE = re.compile(r'^\s*[-*]\s*Stage\s+(?P<number>\d{1,2})(?P<now>,\s*now)?\s*:\s*(?P<text>.*)$', re.I)
+STAGE_REF = re.compile(r'\bstage\s+(\d{1,2})\b', re.I)
+ADMINISTRATOR = re.compile(r'\badministrator:\s*([A-Za-z0-9_-]{1,64})', re.I)
+APPROVAL = re.compile(r'\b(approv\w*|aprob\w*|authori[sz]\w*|autoriz\w*|sergio)\b', re.I)
+
+
+def latest_decision(decisions, slug):
+    """The newest verified decision with ``slug`` (by the signed timestamp in its key)."""
+    best = None
+    for project, items in (decisions or {}).items():
+        for item in items:
+            match = DECISION_KEY.match(item.get('key', ''))
+            if match and match['slug'] == slug and (best is None or match['stamp'] > best[0]):
+                best = (match['stamp'], dict(item, project=project, author=match['author']))
+    return best[1] if best else None
+
+
+def factory_view(snapshot, now=None):
+    """Administrator role, WIP stage, plan stages and tasks per agent, from verified data only."""
+    now = time.time() if now is None else now
+    if not snapshot or snapshot.get('status') != 'ok':
+        return None
+    plan = latest_decision(snapshot['decisions'], 'factory-master-plan')
+    wip = latest_decision(snapshot['decisions'], 'factory-wip')
+    leaderless = latest_decision(snapshot['decisions'], 'factory-leaderless')
+    stages, current = [], None
+    for line in (plan or {}).get('text', '').splitlines():
+        match = STAGE_LINE.match(line)
+        if match:
+            number = int(match['number'])
+            stages.append({'number': number, 'text': text(match['text'], 200)})
+            if match['now']:
+                current = number
+    if wip:
+        found = STAGE_REF.search(wip.get('text', ''))
+        if found:
+            current = int(found.group(1))  # the newest WIP decision states the active stage
+    admin = None
+    for source in (wip, plan):
+        found = ADMINISTRATOR.search((source or {}).get('text', ''))
+        if found:
+            admin = found.group(1)
+            break
+    agents = {a['agent']: a for a in agents_view(snapshot, now)}
+    admin_present = bool(admin and agents.get(admin, {}).get('state') in
+                         ('working', 'waiting-review', 'blocked', 'listening', 'idle', 'messaging'))
+    return {'administrator': admin, 'administrator_present': admin_present,
+            'leaderless': leaderless, 'wip': wip, 'plan': plan, 'stages': stages, 'current_stage': current,
+            'tasks': agent_tasks(snapshot['messages'], now)}
+
+
+TASK_TYPES = ('claim', 'handoff-ready', 'review-request', 'review-result', 'blocked', 'release')
+OPEN_TYPES = ('claim', 'handoff-ready', 'review-request', 'blocked')  # review-result and release close
+ACTIVE_WINDOW = 24 * 3600
+
+
+def agent_tasks(messages, now=None):
+    """Per agent, its open threads: the latest claim / handoff-ready / review / blocked it sent.
+
+    A thread closes for an agent when its latest task message there is a release.
+    Blocked items addressed to the human or mentioning an approval are flagged.
+    """
+    now = time.time() if now is None else now
+    latest = {}
+    for message in messages:
+        if message['type'] in TASK_TYPES:
+            latest[(message['from'], message['project'], message['thread'])] = message
+    tasks = {}
+    for (agent, project, thread), message in latest.items():
+        if message['type'] not in OPEN_TYPES:
+            continue
+        blocked = message['type'] == 'blocked'
+        approval = blocked and (message['to'] == 'human' or bool(APPROVAL.search(message['body'])))
+        tasks.setdefault(agent, []).append({
+            'project': project, 'thread': thread, 'type': message['type'], 'at': message['at'],
+            'to': message['to'], 'blocked': blocked, 'needs_approval': approval,
+            'stale': not message['at'] or now - message['at'] > ACTIVE_WINDOW,
+            'summary': text(message['body'].split('\n', 1)[0], 160)})
+    for items in tasks.values():
+        items.sort(key=lambda t: (t['stale'], not t['needs_approval'], not t['blocked'], -(t['at'] or 0)))
+    return tasks

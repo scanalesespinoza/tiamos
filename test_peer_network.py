@@ -603,3 +603,47 @@ class HeartbeatReaderTests(unittest.TestCase):
         self.assertIs(network.snapshot, first, 'A heartbeat never replaces the snapshot')
         self.assertGreater(network.last_ok, first_ok)
         self.assertEqual(network.version, version, 'Nothing new to redraw')
+
+
+class FactoryTests(unittest.TestCase):
+    def decision(self, slug, text, stamp='20261218T150000000Z', author='claude'):
+        return {'key': f'coord.decision.{stamp}.{slug}.{author}', 'author': author, 'text': text,
+                'ts': '2026-12-18T15:00:00Z'}
+
+    def test_stages_wip_and_administrator_from_explicit_patterns(self):
+        from peer_network import factory_view
+        plan = ('Factory master plan v2 (administrator: claude).\n- Stages\n  - Stage 1, now: Codex 2 tasks.\n'
+                '  - Stage 2: second worker.\n  - Stage 3: second builder.')
+        decisions = {'coord': [self.decision('factory-master-plan', plan),
+                               self.decision('factory-wip', 'Limits, stage 1, old.', '20261218T140000000Z'),
+                               self.decision('factory-wip', 'Limits (administrator: claude), stage 2, now.', '20261218T160000000Z'),
+                               self.decision('factory-leaderless', 'No single point of failure.')]}
+        view = factory_view(validate(snapshot(decisions=decisions, messages=[message('note', 'claude', ago=60)]), NOW), NOW)
+        self.assertEqual([s['number'] for s in view['stages']], [1, 2, 3])
+        self.assertEqual(view['current_stage'], 2, 'The newest WIP decision states the active stage')
+        self.assertEqual(view['wip']['text'], 'Limits (administrator: claude), stage 2, now.')
+        self.assertEqual((view['administrator'], view['administrator_present']), ('claude', True))
+        self.assertTrue(view['leaderless'])
+
+    def test_missing_administrator_is_shown_absent_not_required(self):
+        from peer_network import factory_view
+        decisions = {'coord': [self.decision('factory-wip', 'Limits (administrator: codex), stage 1.')]}
+        view = factory_view(validate(snapshot(decisions=decisions), NOW), NOW)
+        self.assertEqual((view['administrator'], view['administrator_present']), ('codex', False))
+        self.assertEqual(view['stages'], [])
+
+    def test_tasks_per_agent_close_on_release_and_review_result(self):
+        from peer_network import agent_tasks
+        items = [message('claim', 'codex', thread='ai-sdlc-1', ago=600),
+                 message('release', 'codex', thread='ai-sdlc-1', ago=300),
+                 message('claim', 'codex', thread='ai-sdlc-2', ago=200),
+                 message('blocked', 'codex', 'human', thread='ai-sdlc-3', ago=100),
+                 message('blocked', 'codex', thread='ai-sdlc-4', ago=90, body='Waiting on CI'),
+                 message('review-result', 'claude', 'codex', thread='ai-sdlc-2', ago=50),
+                 message('claim', 'claude', thread='ai-sdlc-9', ago=3 * 86400)]
+        tasks = agent_tasks(validate(snapshot(messages=items), NOW)['messages'], NOW)
+        codex = [(t['thread'], t['type'], t['needs_approval']) for t in tasks['codex']]
+        self.assertEqual(codex, [('ai-sdlc-3', 'blocked', True), ('ai-sdlc-4', 'blocked', False),
+                                 ('ai-sdlc-2', 'claim', False)], 'Approval first, then blocked, then newest')
+        self.assertTrue(tasks['claude'][0]['stale'], 'Older than 24 h is not active')
+        self.assertNotIn('ai-sdlc-1', [t['thread'] for t in tasks['codex']])

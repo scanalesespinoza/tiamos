@@ -35,6 +35,7 @@ MAX_REFS = 8
 MAX_REF = 300
 MAX_THREADS = 200
 MAX_REREADS = 40
+MAX_DECISION = 8000  # plans and guidance are a few KB; read only when the log moves
 SOURCES = ('CPEER_MSG', 'KV_CPEER_PRESENCE', 'KV_CPEER_LOG')
 ACTIVE_INTERVAL = 10.0
 IDLE_INTERVALS = (30.0, 60.0, 120.0)
@@ -197,7 +198,7 @@ class Reader:
                     if project in self.handoffs:
                         handoffs[project] = self.handoffs[project]
             try:
-                decisions[project] = [{k: clean(v, 400 if k == 'text' else 120, k == 'text')
+                decisions[project] = [{k: clean(v, MAX_DECISION if k == 'text' else 120, k == 'text')
                                        for k, v in item.items() if isinstance(v, str)}
                                       for item in (await peer.decision_list(project))[-20:]]
             except Exception:  # noqa: BLE001
