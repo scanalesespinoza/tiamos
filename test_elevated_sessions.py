@@ -11,9 +11,9 @@ from elevated_sessions import collect, describe, load_feed
 from session_status import status_code
 
 
-def process(pid=20, uid=0, name='codex', tty='/dev/pts/2', parents=(), birth=10):
+def process(pid=20, uid=0, name='codex', tty='/dev/pts/2', parents=(), birth=10, status='sleeping'):
     return SimpleNamespace(pid=pid, name=lambda: name, uids=lambda: SimpleNamespace(real=uid),
-        terminal=lambda: tty, parents=lambda: list(parents), create_time=lambda: birth)
+        terminal=lambda: tty, parents=lambda: list(parents), create_time=lambda: birth, status=lambda: status)
 
 
 @unittest.skipUnless(os.name == 'posix', 'Optional POSIX elevated-process observer')
@@ -34,6 +34,16 @@ class ObserverTests(unittest.TestCase):
         self.assertEqual([row['pid'] for row in data['sessions']], [20])
         self.assertEqual(set(data['sessions'][0]),
             {'pid', 'created_at', 'provider', 'terminal_pid', 'terminal_created_at', 'shell_pid'})
+
+    def test_a_job_suspended_in_its_shell_is_not_a_session(self):
+        # Claude Code reports a client stopped with Ctrl+Z and the client started next in the
+        # same tab as the same session: only the live one is an agent.
+        terminal = process(10, uid=1000, name='kitty')
+        live = process(30, name='claude', parents=[terminal])
+        stopped = process(31, name='claude', parents=[terminal], status='stopped')
+        zombie = process(32, name='claude', parents=[terminal], status='zombie')
+        data = collect(1000, [stopped, live, zombie], now=100)
+        self.assertEqual([row['pid'] for row in data['sessions']], [30])
 
     def test_shell_identity_comes_from_direct_terminal_child(self):
         terminal = process(10, uid=1000, name='kitty')

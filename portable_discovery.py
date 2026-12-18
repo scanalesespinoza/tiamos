@@ -5,7 +5,7 @@ import time
 import uuid
 
 import psutil
-from process_terminal import candidate_processes, controlling_terminal
+from process_terminal import candidate_processes, controlling_terminal, suspended
 from cli_sessions import STATE, read, save
 from claude_sessions import ClaudeSessions
 from session_history import load_history, history_pin
@@ -19,7 +19,7 @@ def native_clients():
             if name not in {'codex', 'claude', 'node', 'nodejs'}:
                 continue
             terminal = controlling_terminal(process)
-            if process.uids().real != os.getuid() or not terminal:
+            if process.uids().real != os.getuid() or not terminal or suspended(process, psutil):
                 continue
             provider = name if name in {'codex', 'claude'} else None
             if provider is None:

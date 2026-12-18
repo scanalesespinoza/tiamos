@@ -57,7 +57,7 @@ class TerminalIdentityTests(unittest.TestCase):
                 # Only provider and ancestry are synthetic; terminal identity
                 # comes from the real child and newly allocated kernel PTY.
                 clients.append(SimpleNamespace(pid=child.pid, info={'name': 'codex'},
-                    name=lambda: 'codex', uids=lambda: SimpleNamespace(real=0),
+                    name=lambda: 'codex', status=lambda: 'sleeping', uids=lambda: SimpleNamespace(real=0),
                     parents=lambda: [terminal], create_time=process.create_time,
                     cwd=lambda: '/test', open_files=lambda: []))
                 self.assertEqual(len(collect(1000, clients)['sessions']), index + 1)
@@ -98,3 +98,32 @@ class ProcessesNamedTests(unittest.TestCase):
                 self.assertEqual(sorted(processes_named(('claude', 'codex'), proc)), [10, 12])
             with patch.object(sys, 'platform', 'darwin'):
                 self.assertIsNone(processes_named(('claude',), proc))
+
+
+class SuspendedTests(unittest.TestCase):
+    def test_stopped_and_zombie_jobs_are_suspended_unknown_is_not(self):
+        from process_terminal import suspended
+        state = lambda value: SimpleNamespace(status=lambda: value)
+        self.assertTrue(suspended(state(psutil.STATUS_STOPPED), psutil))
+        self.assertTrue(suspended(state(psutil.STATUS_ZOMBIE), psutil))
+        self.assertFalse(suspended(state(psutil.STATUS_SLEEPING), psutil))
+        def gone():
+            raise psutil.NoSuchProcess(1)
+        self.assertFalse(suspended(SimpleNamespace(status=gone), psutil))
+
+    @unittest.skipUnless(os.name == 'posix', 'job control is POSIX')
+    def test_a_real_stopped_process(self):
+        import signal
+        from process_terminal import suspended
+        child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        process = psutil.Process(child.pid)
+        self.assertFalse(suspended(process, psutil))
+        os.kill(child.pid, signal.SIGSTOP)
+        for _ in range(100):
+            if process.status() == psutil.STATUS_STOPPED:
+                break
+            time.sleep(.02)
+        self.assertTrue(suspended(process, psutil))
+        os.kill(child.pid, signal.SIGCONT)

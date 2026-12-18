@@ -18,7 +18,7 @@ import psutil
 # The installed observer runs under -I from a root-owned application bundle.
 import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from process_terminal import controlling_terminal
+from process_terminal import controlling_terminal, suspended
 
 TERMINALS = {'kitty', 'gnome-terminal-server', 'gnome-terminal-', 'konsole',
              'xterm', 'ptyxis', 'kgx', 'alacritty', 'ghostty', 'xfce4-terminal'}
@@ -36,6 +36,8 @@ def describe(process, desktop_uid):
     try:
         provider = process.name().lower()
         if provider not in ('codex', 'claude') or process.uids().real != 0 or not controlling_terminal(process):
+            return None
+        if suspended(process, psutil):  # a job stopped in its shell duplicates the session resumed after it
             return None
         parents = process.parents()[:32]
         terminal = next((parent for parent in parents

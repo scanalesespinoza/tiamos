@@ -48,6 +48,18 @@ def processes_named(names, proc='/proc'):
     return found
 
 
+def suspended(process, psutil):
+    """A job stopped in its shell (Ctrl+Z) or a zombie: not a working agent session.
+
+    Claude Code reports a suspended client and the client started next in the
+    same terminal as the same session, so listing both shows a duplicate.
+    """
+    try:
+        return process.status() in (psutil.STATUS_STOPPED, psutil.STATUS_ZOMBIE)
+    except (psutil.Error, OSError):
+        return False  # unknown: keep the session rather than hide a live one
+
+
 def candidate_processes(names, psutil):
     """psutil processes possibly named ``names``: a /proc fast path or a full scan."""
     pids = processes_named(names)
