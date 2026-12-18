@@ -176,7 +176,8 @@ class MetricsFile:
         self.checked = now
         try:
             # O_NONBLOCK: opening a FIFO without a writer must never block the UI thread.
-            fd = os.open(self.path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, 'O_CLOEXEC', 0))
+            flags = os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_CLOEXEC', 0) | getattr(os, 'O_BINARY', 0)
+            fd = os.open(self.path, flags)
         except FileNotFoundError:
             self._set([], 'missing', None)
             return self.days
