@@ -85,19 +85,23 @@ def pending(messages, administrator=None, now=None):
         if item['resolved_by'] and now is not None and item['resolved_at'] and now - item['resolved_at'] > RESOLVED_WINDOW:
             continue
         future = bool(now is not None and message['at'] and message['at'] > now + CLOCK_SKEW)
-        # Later activity on the thread (any sender) helps spot stale items; it never closes them.
-        later = sorted((m for m in by_thread.get((project, thread), []) if m['seq'] > message['seq']),
-                       key=lambda m: m['seq'])
         result.append({'project': project, 'thread': thread, 'id': message['id'], 'from': requester,
                        'type': message['type'], 'at': None if future else message['at'], 'future': future,
                        'seq': message['seq'], 'body': message['body'],
                        'summary': ' '.join(message['body'].split())[:160], 'copies': item['copies'],
                        'resolved_by': item['resolved_by'],
-                       'later': len(later), 'later_last': ({'type': later[-1]['type'], 'from': later[-1]['from']}
-                                                           if later else None),
+
                        'links': [ref for ref in message['refs'] if GITHUB.match(ref)][:4]})
     result.sort(key=lambda i: (bool(i['resolved_by']), -i['seq']))
-    return result[:MAX_ITEMS]
+    result = result[:MAX_ITEMS]
+    for item in result:
+        # Later activity on the thread (any sender, hub order) helps spot stale items; it never closes them.
+        later = sorted((m for m in by_thread.get((item['project'], item['thread']), []) if m['seq'] > item['seq']),
+                       key=lambda m: m['seq'])
+        item['later'] = len(later)
+        item['later_recent'] = [{'type': m['type'], 'from': m['from'], 'to': m['to'], 'at': m['at']}
+                                for m in later[-6:]]
+    return result
 
 
 def find(items, project, thread, requester):
