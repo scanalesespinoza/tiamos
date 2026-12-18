@@ -491,6 +491,7 @@ class ObservatoryWindow:
                  input_since=lambda: {}, spotlight=lambda: None, attend=lambda ident: None, peers=None):
         self.input_since, self.spotlight, self.attend = input_since, spotlight, attend
         self.peers = peers
+        self.metrics = None  # factory productivity file, opened on first use of the Fábrica view
         self.selected_peer = None
         self.spotlight_id = None
         self.spinners, self.waiting_dots = [], []
@@ -1905,12 +1906,77 @@ class ObservatoryWindow:
             canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text='Ninguna tarea abierta.')
             column_bottom = y + 20
         y = column_bottom + 16
-        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='PRODUCTIVIDAD')
-        canvas.create_text(14, y + 20, anchor='w', fill=MUTED, font=(FONT, 9),
-                           text='Pendiente: requiere autorización del operador para leer las métricas diarias de la fábrica.')
-        limit = max(0, y + 40 + self.scroll - height + 16)
+        y = self._productivity(canvas, y, width, (view['wip'] or {}).get('text', ''))
+        limit = max(0, y + self.scroll - height + 16)
         if self.scroll > limit:
             self.scroll, self.dirty = limit, True
+
+    def _productivity(self, canvas, y, width, wip_text):
+        """Daily factory metrics from the local file (read-only) and the stage gate from the WIP decision."""
+        import factory_metrics
+        if self.metrics is None:
+            self.metrics = factory_metrics.MetricsFile()
+        days = self.metrics.read()
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='PRODUCTIVIDAD')
+        canvas.create_text(width - 14, y, anchor='e', fill=MUTED, font=(FONT, 8),
+                           text=fit(f'Métricas diarias · {self.metrics.path} (solo lectura)', width // 2, 8))
+        y += 22
+        if not days:
+            message = {'missing': 'Aún no hay archivo de métricas diarias.',
+                       'unreadable': 'No se puede leer el archivo de métricas (permisos).',
+                       'empty': 'El archivo de métricas no tiene días válidos.'}.get(self.metrics.state, 'Leyendo métricas…')
+            canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 9), text=message)
+            return y + 24
+        # Stage gate: each check passes, fails, or has no data/threshold.
+        check = factory_metrics.gate(days, wip_text)
+        def number(value, digits=0):
+            return '—' if value is None else f'{value:.{digits}f}'
+        chips = [
+            ('Rendimiento ↑ vs día anterior', check['throughput']),
+            (f"Carga {number(check['load_pct'])} %" + (f" < {number(check['load_limit'])} %" if check['load_limit'] is not None else ''),
+             check['load']),
+            (f"RAM libre {number(check['mem_gib'], 1)} GiB" + (f" ≥ {number(check['memory_floor'], 0)}" if check['memory_floor'] is not None else ''),
+             check['memory']),
+            ('Auditoría/CI a la primera: sin dato', None),
+        ]
+        canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'),
+                           text=f"PUERTA A LA SIGUIENTE ETAPA · {check['day']}")
+        x, y = 14, y + 20
+        for label, passed in chips:
+            mark = '✓ ' if passed else '✗ ' if passed is False else '· '
+            color = '#77e4c8' if passed else '#ff6b6b' if passed is False else MUTED
+            text_w = font(8, 'bold').measure(mark + label) + 16
+            if x + text_w > width - 14:
+                x, y = 14, y + 24
+            round_rect(canvas, x, y - 9, x + text_w, y + 9, 8, fill=PANEL, outline=color, width=1)
+            canvas.create_text(x + 8, y, anchor='w', fill=color, font=(FONT, 8, 'bold'), text=mark + label)
+            x += text_w + 8
+        y += 26
+        # One row per day, newest first, with a bar for merged factory PRs.
+        rows = [factory_metrics.summarize(day) for day in days][::-1][:7]
+        top = max([row['merged'] for row in rows] + [1])
+        columns = [('Día', 14), ('Fusionados (fábrica)', 110), ('Contribuidores', 330), ('Lead mediana / p90', 440),
+                   ('Issues abiertos / cerrados', 590), ('Carga', 760), ('RAM libre', 830)]
+        for title, cx in columns:
+            if cx < width - 60:
+                canvas.create_text(cx, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'), text=title)
+        y += 18
+        for row in rows:
+            bar = int(90 * row['merged'] / top)
+            canvas.create_rectangle(110, y - 6, 110 + max(bar, 2), y + 6, fill='#4a628a', outline='')
+            repos = ', '.join(f'{name} {count}' for name, count in row['repos'].items() if count)
+            values = [(row['day'], 14),
+                      (f"{row['merged']}" + (f'  ({repos})' if repos else ''), 116 + max(bar, 2)),
+                      (str(row['contributor']), 330),
+                      (f"{number(row['lead_median'], 1)} h / {number(row['lead_p90'], 1)} h", 440),
+                      (f"{row['opened']} / {row['closed']}", 590),
+                      (f"{number(row['load_pct'])} %", 760), (f"{number(row['mem_gib'], 1)} GiB", 830)]
+            for index, (value, cx) in enumerate(values):
+                if cx < width - 60:
+                    room = (columns[index + 1][1] if index + 1 < len(columns) else width) - cx - 8
+                    canvas.create_text(cx, y, anchor='w', fill=TEXT, font=(FONT, 8), text=fit(value, room, 8))
+            y += 19
+        return y + 8
 
     def _peer_detail(self, now):
         import peer_network
