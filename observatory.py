@@ -814,6 +814,13 @@ class ObservatoryWindow:
             frame = (number // 2) % 8
             for item, frames, moving in self.animated:
                 self.body.itemconfigure(item, image=frames[frame if moving else 0])
+        for canvas, item in self.spinners:
+            canvas.itemconfigure(item, start=(number * 36) % 360)
+        if number % 3 == 0:
+            step = (number // 3) % 3
+            for canvas, items, color in self.waiting_dots:
+                for index, item in enumerate(items):
+                    canvas.itemconfigure(item, fill=color if index == step else '#3a4860')
         if number % 4 == 0:
             phase = (number // 4) % 2
             for canvas, item, colors in self.pulsing:
@@ -826,7 +833,7 @@ class ObservatoryWindow:
         if self.selected not in self.entries:
             ranked = sorted(conditions, key=lambda ident: SEVERITIES.index(conditions[ident][1]))
             self.selected = ranked[0] if ranked else None
-        self.pulsing = []
+        self.pulsing, self.spinners, self.waiting_dots = [], [], []
         self._header(conditions, now)
         self.header.end()
         if self.current_view() == 'map':
@@ -1449,11 +1456,11 @@ class ObservatoryWindow:
                                text=f"{count} {'mensaje descartado' if count == 1 else 'mensajes descartados'} "
                                     'por firma inválida o ausente')
         agents = peer_network.agents_view(snapshot, now)
+        y = self._hosts_section(top + 34, width, agents, now)
         # Agents, with arcs for who talked to whom in the last two hours.
-        y = top + 34
         canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
                            text=f'AGENTES PARTICIPANTES · {len(agents)}')
-        card_w, card_h, gap = 236, 128, 14
+        card_w, card_h, gap = 236, 190, 14
         columns = max(1, (width - 28 + gap) // (card_w + gap))
         cards_top = y + 70
         centers = {}
@@ -1565,10 +1572,10 @@ class ObservatoryWindow:
         import peer_network
         canvas = self.body
         colors = {'working': '#77e4c8', 'waiting-review': '#80bfff', 'blocked': '#ff6b6b', 'messaging': '#b9a2ff',
-                  'idle': '#869bb2', 'offline': '#5c6778', 'unknown': '#5c6778'}
+                  'listening': '#80bfff', 'idle': '#869bb2', 'offline': '#5c6778', 'unknown': '#5c6778'}
         labels = {'working': 'Trabajando', 'waiting-review': 'Espera revisión', 'blocked': 'Bloqueado',
-                  'messaging': 'Activo por mensajes', 'idle': 'En pausa', 'offline': 'Sin presencia',
-                  'unknown': 'Sin actividad'}
+                  'messaging': 'Activo por mensajes', 'listening': 'Esperando mensajes', 'idle': 'En pausa',
+                  'offline': 'Sin presencia', 'unknown': 'Sin actividad'}
         color = colors[agent['state']]
         selected = self.selected_peer == ('agent', agent['agent'])
         if selected:
@@ -1577,7 +1584,8 @@ class ObservatoryWindow:
         if agent['state'] == 'blocked':
             self.pulsing.append((canvas, card, (color, '#ffffff')))
         accent, accessory = identity('peer:' + agent['agent'], {})
-        visual = {'working': 'working', 'waiting-review': 'waiting', 'blocked': 'error', 'messaging': 'reading'}.get(
+        visual = {'working': 'working', 'waiting-review': 'waiting', 'blocked': 'error', 'messaging': 'reading',
+                  'listening': 'waiting'}.get(
             agent['state'], 'sleeping')
         if not agent['human']:
             frames = self._sprite('peer:' + agent['agent'], {'accent': accent, 'accessory': accessory}, visual,
@@ -1609,10 +1617,132 @@ class ObservatoryWindow:
         if message:
             lines.append((f"último: {message['type']} · {peer_network.ago(now - message['at']) if message['at'] else ''}",
                           MUTED))
-        for index, (line, fill) in enumerate(lines[:3]):
-            canvas.create_text(x + 12, y + 76 + index * 16, anchor='w', fill=fill, font=(FONT, 8),
+        if agent['instances']:
+            # The host is declared by each instance, not attested by the hub.
+            where = ('equipo declarado: ' + ', '.join(agent['hosts'])) if agent['hosts'] else 'equipo no informado'
+            lines.insert(0, (f"{agent['instances']} {'instancia' if agent['instances'] == 1 else 'instancias'} · {where}", TEXT))
+        elif not agent['human']:
+            lines.append(('equipo: no informado por el hub', MUTED))
+        indicator = self._activity_indicator(agent, x + width - 24, y + 20)
+        if indicator:
+            label, color = indicator
+            source = agent.get('mode_source')
+            lines.insert(0, ('● ' + label + (f' ({source})' if source else ''), color))
+        for index, (line, fill) in enumerate(lines[:5]):
+            canvas.create_text(x + 12, y + 76 + index * 15, anchor='w', fill=fill, font=(FONT, 8),
                                text=fit(line, width - 24, 8))
+        self._activity_strip(agent, x + 12, y + height - 26, width - 24, now)
         self.hits.append((x, y + self.scroll, x + width, y + height + self.scroll, ('peer', 'agent', agent['agent'])))
+
+    def _activity_indicator(self, agent, cx, cy):
+        """A spinner while working, an envelope with pulsing dots while waiting for messages."""
+        canvas = self.body
+        mode = agent['mode']
+        if mode == 'working':
+            canvas.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, outline='#2a3546', width=3)
+            arc = canvas.create_arc(cx - 11, cy - 11, cx + 11, cy + 11, start=0, extent=110, style='arc',
+                                    outline='#77e4c8', width=3)
+            self.spinners.append((canvas, arc))
+            label, color = 'trabajando', '#77e4c8'
+        elif mode == 'waiting':
+            canvas.create_rectangle(cx - 11, cy - 8, cx + 11, cy + 8, outline='#80bfff', width=2)
+            canvas.create_line(cx - 11, cy - 8, cx, cy + 1, cx + 11, cy - 8, fill='#80bfff', width=2)
+            dots = [canvas.create_oval(cx - 9 + i * 7, cy + 12, cx - 5 + i * 7, cy + 16, fill='#3a4860', outline='')
+                    for i in range(3)]
+            self.waiting_dots.append((canvas, dots, '#80bfff'))
+            label, color = 'esperando mensajes', '#80bfff'
+        elif mode == 'blocked':
+            canvas.create_oval(cx - 11, cy - 11, cx + 11, cy + 11, fill='#ff6b6b', outline='')
+            canvas.create_line(cx - 6, cy, cx + 6, cy, fill='#111722', width=3)
+            label, color = 'bloqueado', '#ff6b6b'
+        else:
+            return None
+        return label, color
+
+    def _activity_strip(self, agent, x, y, width, now):
+        """Two hours of verified messages: sent above the line, received below; gaps are waiting."""
+        import peer_network
+        snapshot = self.peers.snapshot if self.peers else None
+        if not snapshot:
+            return
+        canvas = self.body
+        sent, received = peer_network.activity_strip(snapshot['messages'], agent['agent'], now)
+        peak = max(1, max(sent + received))
+        bar = width / len(sent)
+        canvas.create_line(x, y, x + width, y, fill='#2a3546')
+        for index, (up, down) in enumerate(zip(sent, received)):
+            bx = x + index * bar
+            if up:
+                canvas.create_rectangle(bx + 1, y - 2 - 10 * up / peak, bx + bar - 1, y - 1, fill='#77e4c8', outline='')
+            if down:
+                canvas.create_rectangle(bx + 1, y + 1, bx + bar - 1, y + 2 + 8 * down / peak, fill='#80bfff', outline='')
+        canvas.create_text(x, y + 14, anchor='w', fill=MUTED, font=(FONT, 6), text='-2 h')
+        canvas.create_text(x + width, y + 14, anchor='e', fill=MUTED, font=(FONT, 6), text='enviados ▲ · recibidos ▼ · ahora')
+
+    def _hosts_section(self, y, width, agents, now):
+        """Computers: this one with exact local instances; remote ones when the hub reports them."""
+        import peer_network
+        canvas = self.body
+        canvas.create_text(14, y, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='EQUIPOS')
+        y += 16
+        chats = [dict(entry.get('chat') or {}, unavailable=entry.get('unavailable')) for entry in self.entries.values()]
+        local = peer_network.local_instances(chats)
+        names = {'claude': 'Claude', 'codex': 'Codex', 'otro': 'Otro'}
+        box_w = min(560, width - 28)
+        rows = max(1, len(local))
+        box_h = 34 + rows * 24
+        round_rect(canvas, 14, y, 14 + box_w, y + box_h, 10, fill=PANEL, outline='#77e4c8', width=2)
+        canvas.create_text(28, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
+                           text=fit(peer_network.local_host(), box_w - 200, 10, 'bold'))
+        canvas.create_text(14 + box_w - 14, y + 16, anchor='e', fill=MUTED, font=(FONT, 8),
+                           text='este equipo · observado por tiamos')
+        colors = {'working': '#77e4c8', 'input': '#ff8a5c', 'waiting': '#869bb2', 'unknown': '#3a4860'}
+        row_y = y + 40
+        if not local:
+            canvas.create_text(28, row_y, anchor='w', fill=MUTED, font=(FONT, 9), text='Sin agentes corriendo ahora.')
+        for provider, counts in sorted(local.items()):
+            canvas.create_text(28, row_y, anchor='w', fill=TEXT, font=(FONT, 9, 'bold'),
+                               text=f"{names[provider]} ×{counts['total']}")
+            dot_x = 120
+            for kind in counts['states'][:24]:
+                if kind == 'waiting':
+                    canvas.create_oval(dot_x, row_y - 5, dot_x + 10, row_y + 5, outline=colors[kind], width=2)
+                else:
+                    dot = canvas.create_oval(dot_x, row_y - 5, dot_x + 10, row_y + 5, fill=colors[kind], outline='')
+                    if kind == 'working':
+                        self.pulsing.append((canvas, dot, (colors[kind], '#ffffff')))
+                dot_x += 14
+            parts = [f"{counts[k]} {label}" for k, label in (('working', 'trabajando'), ('input', 'esperan tu respuesta'),
+                                                              ('waiting', 'en espera'), ('unknown', 'sin estado')) if counts[k]]
+            canvas.create_text(dot_x + 8, row_y, anchor='w', fill=MUTED, font=(FONT, 8),
+                               text=fit(' · '.join(parts), 14 + box_w - dot_x - 20, 8))
+            row_y += 24
+        remote_hosts = sorted({host for agent in agents for host in agent['hosts']})
+        rx = 14 + box_w + 14
+        if rx + 220 <= width:
+            round_rect(canvas, rx, y, width - 14, y + box_h, 10, fill=PANEL, outline='#2a3546', width=2)
+            if remote_hosts:
+                canvas.create_text(rx + 14, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'),
+                                   text='Equipos remotos (declarados por cada instancia)')
+                for index, host in enumerate(remote_hosts[:4]):
+                    members = [a for a in agents if host in a['hosts']]
+                    canvas.create_text(rx + 14, y + 40 + index * 20, anchor='w', fill=TEXT, font=(FONT, 9),
+                                       text=fit(f"{host}: " + ', '.join(f"{a['agent']} ×{a['instances'] or 1}" for a in members),
+                                                width - rx - 40, 9))
+            else:
+                canvas.create_text(rx + 14, y + 16, anchor='w', fill=TEXT, font=(FONT, 10, 'bold'), text='Equipos remotos')
+                canvas.create_text(rx + 14, y + 38, anchor='nw', fill=MUTED, font=(FONT, 8), width=width - rx - 40,
+                                   text='El hub de context-peer aún no informa en qué equipo corre cada agente ni '
+                                        'cuántas instancias tiene. Se mostrarán aquí cuando lo publique (solicitado).')
+        legend = [('trabajando', colors['working'], True), ('espera tu respuesta', colors['input'], True),
+                  ('en espera', colors['waiting'], False)]
+        lx = 28
+        ly = y + box_h + 12
+        for label, color, filled in legend:
+            canvas.create_oval(lx, ly - 4, lx + 8, ly + 4, fill=color if filled else '', outline=color, width=2)
+            canvas.create_text(lx + 12, ly, anchor='w', fill=MUTED, font=(FONT, 7), text=label)
+            lx += 26 + font(7).measure(label)
+        return ly + 20
 
     def _peer_detail(self, now):
         import peer_network

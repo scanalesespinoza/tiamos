@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -27,7 +28,10 @@ BRIDGE = Path(__file__).resolve().parent / 'context_peer_bridge.py'
 MAX_LINE = 4 * 1024 * 1024
 STALE_AFTER = 90
 PRESENCE_TTL = 15 * 60
-STATES = ('working', 'waiting-review', 'blocked', 'idle')
+# 'listening' (blocked in a fetch, waiting for messages) comes with per-instance presence (context-peer #22).
+STATES = ('working', 'waiting-review', 'blocked', 'idle', 'listening')
+MAX_INSTANCES = 16
+STATE_PRIORITY = {'working': 0, 'blocked': 1, 'waiting-review': 2, 'listening': 3, 'idle': 4}
 MESSAGE_TYPES = ('claim', 'release', 'handoff-ready', 'review-request', 'review-result', 'question',
                  'answer', 'blocked', 'ack', 'note')
 VERDICTS = ('approve', 'changes-requested', 'comment')
@@ -76,7 +80,10 @@ def validate(raw, now=None):
         status = entry.get('status') if entry.get('status') in STATES else 'idle'
         presence.append({'agent': token(entry['agent']), 'status': status,
                          'project': token(entry.get('project')), 'note': text(entry.get('note'), 200),
-                         'at': parse_ts(entry.get('ts'))})
+                         'at': parse_ts(entry.get('ts')),
+                         # Optional per-instance fields (requested from context-peer); absent today.
+                         'host': token(entry.get('host'))[:32],
+                         'instance': token(entry.get('instance'))})
     messages = []
     for item in items('messages', list)[-400:]:
         if not isinstance(item, dict) or item.get('type') not in MESSAGE_TYPES or not token(item.get('from')):
@@ -121,7 +128,17 @@ def agents_view(snapshot, now=None):
     names = set(snapshot['agents']) | {p['agent'] for p in snapshot['presence']} | \
         {m['from'] for m in snapshot['messages']}
     names.discard(snapshot.get('identity'))
-    presence = {p['agent']: p for p in snapshot['presence']}
+    presence = {}
+    instances = {}
+    for entry in sorted(snapshot['presence'], key=lambda e: -(e['at'] or 0)):
+        fresh_entry = entry['at'] and now - entry['at'] <= PRESENCE_TTL
+        if fresh_entry and entry['instance'] and len(instances.get(entry['agent'], [])) < MAX_INSTANCES:
+            instances.setdefault(entry['agent'], []).append(entry)
+        current = presence.get(entry['agent'])
+        # The agent shows its most active fresh entry: any instance working means working.
+        if current is None or (fresh_entry and (not (current['at'] and now - current['at'] <= PRESENCE_TTL)
+                                                or STATE_PRIORITY[entry['status']] < STATE_PRIORITY[current['status']])):
+            presence[entry['agent']] = entry
     last = {}
     for message in snapshot['messages']:
         last[message['from']] = message
@@ -132,14 +149,95 @@ def agents_view(snapshot, now=None):
         # Without fresh presence, a recent verified message still proves activity.
         recent = message and message['at'] and now - message['at'] <= PRESENCE_TTL
         state = entry['status'] if fresh else 'messaging' if recent else 'offline' if message or entry else 'unknown'
+        live = instances.get(name, [])
+        hosts = sorted({entry['host'] for entry in live if entry['host']})
+        sent = [m['at'] for m in snapshot['messages'] if m['from'] == name and m['at']]
+        mode, source = activity_mode(state, max(sent, default=None), now)
         agents.append({'agent': name, 'human': name == 'human', 'state': state,
+                       'mode': mode, 'mode_source': source,
+                       # Instances and hosts are known only when presence carries them per instance.
+                       'instances': len({e['instance'] for e in live if e['instance']}) or None,
+                       'hosts': hosts,
                        'project': (entry or {}).get('project') or (message or {}).get('project', ''),
                        'note': entry['note'] if fresh else '',
                        'presence_at': entry['at'] if entry else None,
                        'last_message': message, 'last_at': max(filter(None, [(entry or {}).get('at'),
                                                                           (message or {}).get('at')]), default=None)})
-    order = {'working': 0, 'waiting-review': 1, 'blocked': 2, 'messaging': 3, 'idle': 4, 'offline': 5, 'unknown': 6}
+    order = {'working': 0, 'waiting-review': 1, 'blocked': 2, 'listening': 3, 'messaging': 4, 'idle': 5,
+             'offline': 6, 'unknown': 7}
     return sorted(agents, key=lambda a: (a['human'], order[a['state']], -(a['last_at'] or 0), a['agent']))
+
+
+WORKING_WINDOW = 5 * 60
+
+
+def activity_mode(state, last_sent, now):
+    """Working, waiting for messages, blocked or offline, and where that comes from.
+
+    Fresh presence is authoritative. Without it, an agent that sent a verified
+    message in the last five minutes is shown working, and within the presence
+    TTL waiting; both are labelled as derived from messages.
+    """
+    if state == 'working':
+        return 'working', 'presencia'
+    if state in ('waiting-review', 'idle', 'listening'):
+        return 'waiting', 'presencia'
+    if state == 'blocked':
+        return 'blocked', 'presencia'
+    if last_sent and now - last_sent <= WORKING_WINDOW:
+        return 'working', 'según mensajes'
+    if last_sent and now - last_sent <= PRESENCE_TTL:
+        return 'waiting', 'según mensajes'
+    return 'offline', ''
+
+
+def activity_strip(messages, agent, now, window=7200, buckets=24):
+    """Messages sent and received by ``agent`` per time bucket, oldest first."""
+    sent, received = [0] * buckets, [0] * buckets
+    size = window / buckets
+    for message in messages:
+        at = message['at']
+        if not at or not 0 <= now - at < window:
+            continue
+        index = min(buckets - 1, int((at - (now - window)) // size))
+        if message['from'] == agent:
+            sent[index] += 1
+        elif message['to'] == agent or message['to'] in ('*', '_all'):
+            received[index] += 1
+    return sent, received
+
+
+LOCAL_WORKING = ('working', 'tool_wait', 'delegated')
+
+
+def local_host():
+    return socket.gethostname().split('.')[0] or 'este equipo'
+
+
+def local_instances(chats):
+    """Running local CLI instances per provider, by what each is doing now.
+
+    ``chats`` are the sessions tiamos observes on this computer (including
+    elevated ones). Closed CLIs are not running and are not counted.
+    """
+    from session_status import status_code
+    providers = {}
+    for chat in chats:
+        code = status_code(chat)
+        if code == 'closed':
+            continue
+        provider = chat.get('provider') if chat.get('provider') in ('claude', 'codex') else 'otro'
+        counts = providers.setdefault(provider, {'total': 0, 'working': 0, 'input': 0, 'waiting': 0, 'unknown': 0,
+                                                 'states': []})
+        kind = ('working' if code in LOCAL_WORKING else 'input' if code == 'input'
+                else 'unknown' if code in ('unknown', 'unavailable') else 'waiting')
+        counts['total'] += 1
+        counts[kind] += 1
+        counts['states'].append(kind)
+    for counts in providers.values():
+        order = {'working': 0, 'input': 1, 'waiting': 2, 'unknown': 3}
+        counts['states'].sort(key=order.get)
+    return providers
 
 
 ISSUE_THREAD = re.compile(r'^(?P<prefix>[\w-]+?)-(?P<number>\d{1,7})$')

@@ -305,3 +305,50 @@ class InstallerTests(unittest.TestCase):
         broken = Path(folder.name) / 'broken.tar'
         broken.write_bytes(b'not a tar')
         self.assertIsNone(installer.bundle_role(broken))
+
+
+class HostsAndActivityTests(unittest.TestCase):
+    def test_activity_mode_prefers_presence_then_messages(self):
+        from peer_network import activity_mode
+        self.assertEqual(activity_mode('working', None, NOW), ('working', 'presencia'))
+        self.assertEqual(activity_mode('listening', None, NOW), ('waiting', 'presencia'))
+        self.assertEqual(activity_mode('blocked', None, NOW), ('blocked', 'presencia'))
+        self.assertEqual(activity_mode('messaging', NOW - 60, NOW), ('working', 'según mensajes'))
+        self.assertEqual(activity_mode('messaging', NOW - 600, NOW), ('waiting', 'según mensajes'))
+        self.assertEqual(activity_mode('offline', NOW - 3600, NOW), ('offline', ''))
+
+    def test_activity_strip_buckets_sent_and_received(self):
+        from peer_network import activity_strip
+        clean = validate(snapshot(messages=[message('note', 'codex', 'claude', ago=100),
+                                            message('note', 'claude', 'codex', ago=200),
+                                            message('note', 'claude', '_all', ago=7000),
+                                            message('note', 'claude', 'codex', ago=9000)]), NOW)
+        sent, received = activity_strip(clean['messages'], 'codex', NOW, window=7200, buckets=24)
+        self.assertEqual((sum(sent), sum(received)), (1, 2), 'Broadcasts count as received; old ones are out')
+        self.assertEqual(sent[-1], 1)
+
+    def test_local_instances_by_provider_and_state(self):
+        from peer_network import local_instances
+        def chat(provider, state='working', phase='Edición de archivos', live=True, **activity):
+            return {'provider': provider, 'state': state, 'terminal': {'live': live},
+                    'activity': dict(phase=phase, **activity)}
+        counts = local_instances([chat('claude'), chat('claude', phase='Esperando intervención'),
+                                  chat('claude', 'sleeping', 'Turno finalizado', finished_at=5),
+                                  chat('claude', 'sleeping', live=False), chat('codex', 'unknown')])
+        self.assertEqual(counts['claude']['total'], 3, 'A closed CLI is not running')
+        self.assertEqual(counts['claude']['states'], ['working', 'input', 'waiting'])
+        self.assertEqual(counts['codex']['unknown'], 1)
+
+    def test_per_instance_presence_groups_hosts_and_picks_the_most_active(self):
+        entries = [{'agent': 'codex', 'instance': f'{i:08x}', 'host': 'wsl-box', 'status': 'listening',
+                    'ts': iso(30 + i)} for i in range(20)]
+        entries.append({'agent': 'codex', 'instance': 'abcdef01', 'host': 'laptop', 'status': 'working', 'ts': iso(400)})
+        entries.append({'agent': 'claude', 'status': 'idle', 'ts': iso(60)})  # single-key form, no host
+        entries.append({'agent': 'claude', 'instance': 'deadbeef', 'host': 'bad host!', 'status': 'working',
+                        'ts': iso(30)})
+        agents = {a['agent']: a for a in agents_view(validate(snapshot(presence=entries), NOW), NOW)}
+        self.assertEqual(agents['codex']['state'], 'working', 'Any working instance makes the agent working')
+        self.assertEqual(agents['codex']['instances'], 16, 'Instances are capped, newest first')
+        self.assertEqual(agents['codex']['hosts'], ['wsl-box'], 'The older instance beyond the cap is dropped')
+        self.assertEqual(agents['claude']['hosts'], [], 'An invalid host label is not shown')
+        self.assertEqual(agents['claude']['instances'], 1)
