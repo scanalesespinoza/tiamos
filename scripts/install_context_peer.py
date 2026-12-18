@@ -7,6 +7,7 @@ or the human's configuration). The bundle's SHA-256 must be given and match.
 Credentials are installed by context-peer with mode 600 and are never printed.
 
     python3 scripts/install_context_peer.py --bundle tiamos.cpeer-bundle.tar --bundle-sha256 <hash> --delete-bundle
+    python3 scripts/install_context_peer.py --upgrade-client   # only update the pinned client
 
 Restart tiamos afterwards (tiamos off; tiamos on).
 """
@@ -21,8 +22,9 @@ import tarfile
 import tomllib
 import venv
 
-# Reviewed context-peer revision: observer role, signed verdicts, both subject formats.
-CONTEXT_PEER = 'git+https://github.com/os-santiago/context-peer@82d5ee9505121bf27b61ab16c258f258ce262402'
+# Reviewed context-peer revision: observer role, signed verdicts, both subject formats, and the
+# extended presence of #30 (resting/account/working fields), which older readers reject as malformed.
+CONTEXT_PEER = 'git+https://github.com/os-santiago/context-peer@77dc62f932e6b76704138830cc423a7679864a48'
 HOME = Path.home()
 VENV = HOME / '.local/share/tiamos/context-peer/venv'
 CONFIG_DIR = HOME / '.config/tiamos/context-peer'
@@ -49,16 +51,55 @@ def bundle_role(path):
     return manifest.get('role') if isinstance(manifest, dict) else None
 
 
+def pinned_commit(package):
+    """The commit a git+https requirement pins, or None."""
+    _, _, ref = package.rpartition('@')
+    return ref if len(ref) == 40 and all(c in '0123456789abcdef' for c in ref) else None
+
+
+def installed_commit():
+    """The commit pip recorded for the installed context-peer (PEP 610 direct_url.json), or None."""
+    script = ("import importlib.metadata as m, json\n"
+              "info = json.loads(m.distribution('context-peer').read_text('direct_url.json') or '{}')\n"
+              "print(info.get('vcs_info', {}).get('commit_id', ''))")
+    result = subprocess.run([str(VENV / 'bin/python'), '-I', '-c', script], capture_output=True, text=True)
+    return result.stdout.strip() or None if result.returncode == 0 else None
+
+
+def install_client(package):
+    print('Installing the pinned context-peer client')
+    pip = [str(VENV / 'bin/python'), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check']
+    # The package version does not change between commits, so pip would keep an older
+    # commit: force the pinned one, then resolve dependencies normally.
+    subprocess.run(pip + ['--force-reinstall', '--no-deps', f'context-peer @ {package}'], check=True)
+    subprocess.run(pip + [f'context-peer @ {package}'], check=True)
+    expected, found = pinned_commit(package), installed_commit()
+    if expected and found != expected:
+        raise SystemExit(f'The installed client is at {found or "an unknown revision"}, not the pinned {expected}.')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument('--bundle', required=True, type=Path, help="the operator's tiamos onboarding bundle")
-    parser.add_argument('--bundle-sha256', required=True, help='SHA-256 the operator gave you for the bundle')
+    parser.add_argument('--bundle', type=Path, help="the operator's tiamos onboarding bundle")
+    parser.add_argument('--bundle-sha256', help='SHA-256 the operator gave you for the bundle')
+    parser.add_argument('--upgrade-client', action='store_true',
+                        help='only reinstall the pinned client in the existing environment; the identity is untouched')
     parser.add_argument('--package', default=CONTEXT_PEER, help='pinned context-peer requirement')
     parser.add_argument('--force', action='store_true', help='replace files installed from an earlier bundle')
     parser.add_argument('--delete-bundle', action='store_true', help='delete the bundle after a successful install')
     args = parser.parse_args()
     if os.name != 'posix' or os.getuid() == 0:
         parser.error('Run as your desktop user (not root); context-peer clients are POSIX only.')
+    if args.upgrade_client:
+        if args.bundle or args.bundle_sha256 or args.force or args.delete_bundle:
+            parser.error('--upgrade-client only updates the client; it takes no bundle options.')
+        if not (VENV / 'bin/python').is_file() or not (CONFIG_DIR / 'config.toml').is_file():
+            raise SystemExit('No existing installation to upgrade; install with --bundle first.')
+        install_client(args.package)
+        print('Client upgraded. Restart tiamos (tiamos off; tiamos on).')
+        return
+    if not args.bundle or not args.bundle_sha256:
+        parser.error('--bundle and --bundle-sha256 are required (or use --upgrade-client).')
     if not args.bundle.is_file():
         parser.error(f'Bundle not found: {args.bundle}')
     if sha256(args.bundle) != args.bundle_sha256.strip().lower():
@@ -70,9 +111,7 @@ def main():
     if not (VENV / 'bin/python').is_file():
         print(f'Creating {VENV}')
         venv.EnvBuilder(with_pip=True, clear=False).create(VENV)
-    print('Installing the pinned context-peer client')
-    subprocess.run([str(VENV / 'bin/python'), '-m', 'pip', 'install', '--quiet', '--disable-pip-version-check',
-                    f'context-peer @ {args.package}'], check=True)
+    install_client(args.package)
     CONFIG_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(CONFIG_DIR, 0o700)
     config = CONFIG_DIR / 'config.toml'

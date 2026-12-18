@@ -36,10 +36,21 @@ MAX_LINE = 4 * 1024 * 1024
 STALE_AFTER = 300
 PRESENCE_TTL = 15 * 60
 # 'listening' (blocked in a fetch, waiting for messages) comes with per-instance presence (context-peer #22).
-STATES = ('working', 'waiting-review', 'blocked', 'idle', 'listening')
+# 'resting' (usage limit or manual rest, with a UTC deadline) comes from context-peer #30.
+STATES = ('working', 'waiting-review', 'blocked', 'idle', 'listening', 'resting')
 MAX_INSTANCES = 16
 # Blocked first: it usually needs attention, and a working sibling must not hide it.
-STATE_PRIORITY = {'blocked': 0, 'working': 1, 'waiting-review': 2, 'listening': 3, 'idle': 4}
+STATE_PRIORITY = {'blocked': 0, 'working': 1, 'waiting-review': 2, 'listening': 3, 'resting': 4, 'idle': 5}
+# context-peer's public provider label: never a login, account id or secret.
+ACCOUNT = re.compile(r'^(?:openai|google|qwen|local|anthropic)(?:-[a-z][a-z0-9-]{0,11})?$', re.A)
+# Extended presence times are UTC ISO 8601 exactly as context-peer writes them.
+UTC_TIME = re.compile(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{6})?Z', re.A)
+REST_REASONS = ('usage-limit', 'manual')
+# A worker that could not confirm its child stopped posts this; the agent stays blocked until cleared.
+# The whole body, exactly as context-peer's guard_child writes it: "<message uuid>: child-exit-unconfirmed pid=N".
+UNSAFE_EXIT = re.compile(r'[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}'
+                         r': child-exit-unconfirmed pid=([1-9][0-9]{0,9})', re.A)
+MAX_UNSAFE = 64
 HOST = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.-]{0,31}$')  # ASCII only: no look-alike labels
 INSTANCE = re.compile(r'^[0-9a-f]{8}$')
 CLOCK_SKEW = 60
@@ -74,6 +85,21 @@ def parse_ts(value):
     return stamp.timestamp()
 
 
+def utc_time(value):
+    """A timestamp from a UTC ISO 8601 value exactly as context-peer writes it, else None.
+
+    Like upstream's valid_time: the value must round-trip through isoformat (no
+    fraction, or exactly six digits that are not all zero).
+    """
+    if not isinstance(value, str) or not UTC_TIME.fullmatch(value):
+        return None
+    try:
+        moment = dt.datetime.fromisoformat(value.replace('Z', '+00:00')).astimezone(dt.timezone.utc)
+    except ValueError:
+        return None
+    return moment.timestamp() if moment.isoformat().replace('+00:00', 'Z') == value else None
+
+
 def validate(raw, now=None):
     """A clean snapshot from one helper line, or None when it is not acceptable."""
     now = time.time() if now is None else now
@@ -96,9 +122,16 @@ def validate(raw, now=None):
                          'project': token(entry.get('project')), 'note': text(entry.get('note'), 200),
                          'at': parse_ts(entry.get('ts')),
                          # Optional per-instance fields (requested from context-peer); absent today.
-                         'host': entry['host'] if isinstance(entry.get('host'), str) and HOST.match(entry['host']) else '',
+                         'host': entry['host'] if isinstance(entry.get('host'), str) and HOST.fullmatch(entry['host']) else '',
                          'instance': entry['instance'] if isinstance(entry.get('instance'), str)
-                         and INSTANCE.match(entry['instance']) else ''})
+                         and INSTANCE.fullmatch(entry['instance']) else '',
+                         # Extended presence (context-peer #30); absent in older records.
+                         'account': entry['account'] if isinstance(entry.get('account'), str)
+                         and ACCOUNT.fullmatch(entry['account']) else '',
+                         'until': utc_time(entry.get('until')) if status == 'resting' else None,
+                         'reason': entry['reason'] if status == 'resting' and entry.get('reason') in REST_REASONS else '',
+                         'started': utc_time(entry.get('started')) if status == 'working' else None,
+                         'thread': token(entry.get('thread')) if status == 'working' else ''})
     messages = []
     for item in items('messages', list)[-400:]:
         if not isinstance(item, dict) or item.get('type') not in MESSAGE_TYPES or not token(item.get('from')):
@@ -163,6 +196,7 @@ def agents_view(snapshot, now=None):
     last = {}
     for message in snapshot['messages']:
         last[message['from']] = message
+    unsafe = unsafe_exits(snapshot)
     agents = []
     for name in names:
         entry, message = presence.get(name), last.get(name)
@@ -170,6 +204,8 @@ def agents_view(snapshot, now=None):
         # Without fresh presence, a recent verified message still proves activity.
         recent = message and fresh(message['at'])
         state = entry['status'] if live_presence else 'messaging' if recent else 'offline' if message or entry else 'unknown'
+        if name in unsafe:
+            state = 'blocked'  # sticky: a later presence never hides an unconfirmed child exit
         live = list(instances.get(name, {}).values())
         host_counts = {}
         for item in live:
@@ -178,6 +214,8 @@ def agents_view(snapshot, now=None):
         hosts = sorted(host_counts)
         sent = [m['at'] for m in snapshot['messages'] if m['from'] == name and m['at'] and m['at'] <= now + CLOCK_SKEW]
         mode, source = activity_mode(state, max(sent, default=None), now)
+        if name in unsafe:
+            source = 'proceso hijo sin confirmar'
         agents.append({'agent': name, 'human': name == 'human', 'state': state,
                        'mode': mode, 'mode_source': source,
                        # Instances and hosts are known only when presence carries them per instance.
@@ -186,14 +224,67 @@ def agents_view(snapshot, now=None):
                        'project': (entry or {}).get('project') or (message or {}).get('project', ''),
                        'note': entry['note'] if live_presence else '',
                        'presence_at': entry['at'] if entry else None,
+                       'account': (entry or {}).get('account', ''),
+                       'rest_until': entry['until'] if live_presence and entry['status'] == 'resting' else None,
+                       'rest_reason': entry['reason'] if live_presence and entry['status'] == 'resting' else '',
+                       'task_thread': entry['thread'] if live_presence and entry['status'] == 'working' else '',
+                       'task_started': entry['started'] if live_presence and entry['status'] == 'working' else None,
+                       'unsafe': unsafe.get(name),
                        'last_message': message, 'last_at': max(filter(None, [(entry or {}).get('at'),
                                                                           (message or {}).get('at')]), default=None)})
-    order = {'working': 0, 'waiting-review': 1, 'blocked': 2, 'listening': 3, 'messaging': 4, 'idle': 5,
-             'offline': 6, 'unknown': 7}
+    order = {'working': 0, 'waiting-review': 1, 'blocked': 2, 'listening': 3, 'resting': 4, 'messaging': 5,
+             'idle': 6, 'offline': 7, 'unknown': 8}
     return sorted(agents, key=lambda a: (a['human'], order[a['state']], -(a['last_at'] or 0), a['agent']))
 
 
 WORKING_WINDOW = 5 * 60
+UNSAFE_CLEARS = ('release', 'ack')
+HUMAN_CLEARS = ('answer', 'release', 'ack')
+
+
+def open_unsafe(messages, carried=()):
+    """Unconfirmed child exits still open, as report dicts (bounded).
+
+    A report is a signed ``blocked`` whose whole body is context-peer's
+    ``<uuid>: child-exit-unconfirmed pid=N``. It stays open until a later
+    message on the same thread, in hub order (``seq``), clears it: a release or
+    ack from the reporting agent, or an answer, release or ack from the human
+    addressed to that agent or replying to the report. Presence never clears it.
+    ``carried`` holds reports from earlier snapshots, so a report that left the
+    newest-messages window stays open until it is actually cleared.
+    """
+    reports = {(r['agent'], r['project'], r['thread']): dict(r) for r in carried}
+    for message in sorted(messages, key=lambda m: m['seq']):
+        match = UNSAFE_EXIT.fullmatch(message['body']) if message['type'] == 'blocked' else None
+        if match:
+            key = (message['from'], message['project'], message['thread'])
+            if key not in reports or message['seq'] >= reports[key]['seq']:
+                reports[key] = {'agent': message['from'], 'project': message['project'], 'thread': message['thread'],
+                                'pid': int(match.group(1)), 'at': message['at'], 'seq': message['seq'],
+                                'id': message['id']}
+            continue
+        for key, report in list(reports.items()):
+            if (report['project'], report['thread']) != (message['project'], message['thread']) \
+                    or message['seq'] <= report['seq']:
+                continue
+            own = message['from'] == report['agent'] and message['type'] in UNSAFE_CLEARS
+            human = message['from'] == 'human' and message['type'] in HUMAN_CLEARS and \
+                (message['to'] == report['agent'] or message['reply_to'] == report['id'])
+            if own or human:
+                del reports[key]
+    return sorted(reports.values(), key=lambda r: -r['seq'])[:MAX_UNSAFE]
+
+
+def unsafe_exits(snapshot):
+    """The newest open unconfirmed child exit per agent."""
+    reports = snapshot.get('unsafe_open')
+    if reports is None:
+        reports = open_unsafe(snapshot['messages'])
+    result = {}
+    for report in reports:
+        if report['agent'] not in result or report['seq'] > result[report['agent']]['seq']:
+            result[report['agent']] = report
+    return result
 
 
 def activity_mode(state, last_sent, now):
@@ -213,6 +304,8 @@ def activity_mode(state, last_sent, now):
         return 'idle', 'presencia'
     if state == 'blocked':
         return 'blocked', 'presencia'
+    if state == 'resting':
+        return 'resting', 'presencia'
     if last_sent and now - last_sent <= WORKING_WINDOW:
         return 'working', 'según mensajes'
     if last_sent and now - last_sent <= PRESENCE_TTL:
@@ -420,6 +513,9 @@ class PeerNetwork:
                 continue
             with self.lock:
                 if snapshot['status'] == 'ok':
+                    # Open unsafe reports survive the newest-messages window until they are cleared.
+                    snapshot['unsafe_open'] = open_unsafe(snapshot['messages'],
+                                                          (self.snapshot or {}).get('unsafe_open') or ())
                     self.last_ok, self.snapshot, self.error = snapshot['received'], snapshot, None
                     self.oversized = False
                     delivered = True
@@ -536,6 +632,8 @@ def factory_view(snapshot, now=None):
     admin_present = bool(admin and agents.get(admin, {}).get('state') in
                          ('working', 'waiting-review', 'blocked', 'listening', 'idle', 'messaging'))
     return {'administrator': admin, 'administrator_present': admin_present,
+            # A resting administrator is not acting: shown as resting, not present.
+            'administrator_state': agents.get(admin, {}).get('state') if admin else None,
             'leaderless': leaderless, 'wip': wip, 'plan': plan, 'stages': stages, 'current_stage': current,
             'tasks': agent_tasks(snapshot['messages'], now)}
 
