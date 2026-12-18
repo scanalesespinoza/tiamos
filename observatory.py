@@ -1942,14 +1942,23 @@ class ObservatoryWindow:
         check = factory_metrics.gate(days, wip_text)
         def number(value, digits=0):
             return '—' if value is None else f'{value:.{digits}f}'
+
+        def first_pass(counts):  # "passed/total", or a dash for no data (never zero)
+            return '—' if counts is None else f'{counts[0]}/{counts[1]}'
         chips = [
             ('Rendimiento ↑ vs día anterior', check['throughput']),
             (f"Carga {number(check['load_pct'])} %" + (f" < {number(check['load_limit'])} %" if check['load_limit'] is not None else ''),
              check['load']),
             (f"RAM libre {number(check['mem_gib'], 1)} GiB" + (f" ≥ {number(check['memory_floor'], 0 if float(check['memory_floor']).is_integer() else 1)}" if check['memory_floor'] is not None else ''),
              check['memory']),
-            ('Auditoría/CI a la primera: sin dato', None),
         ]
+        for kind, label in (('audit', 'Auditoría a la primera'), ('ci', 'CI a la primera')):
+            item = check['first_pass'][kind]
+            if item['rate'] is None:
+                chips.append((f'{label}: sin dato', None))
+            else:
+                base = f" ≥ base {number(item['baseline'])} %" if item['baseline'] is not None else ' · sin base'
+                chips.append((f"{label} {number(item['rate'])} %{base}", item['ok']))
         canvas.create_text(14, y, anchor='w', fill=MUTED, font=(FONT, 8, 'bold'),
                            text=f"PUERTA A LA SIGUIENTE ETAPA · {check['day']}")
         x, y = 14, y + 20
@@ -1967,7 +1976,8 @@ class ObservatoryWindow:
         rows = [factory_metrics.summarize(day) for day in days][::-1][:7]
         top = max([row['merged'] for row in rows] + [1])
         columns = [('Día', 14), ('Fusionados (fábrica)', 110), ('Contribuidores', 330), ('Lead mediana / p90 máx.', 440),
-                   ('Issues abiertos / cerrados', 590), ('Carga', 760), ('RAM libre', 830)]
+                   ('Issues abiertos / cerrados', 590), ('Carga', 760), ('RAM libre', 830),
+                   ('A la primera: auditoría / CI', 920)]
         for index, (title, cx) in enumerate(columns):
             if cx < width - 60:
                 room = (columns[index + 1][1] if index + 1 < len(columns) else width) - cx - 8
@@ -1983,7 +1993,8 @@ class ObservatoryWindow:
                       (str(row['contributor']), 330),
                       (f"{number(row['lead_median'], 1)} h / {number(row['lead_p90'], 1)} h", 440),
                       (f"{row['opened']} / {row['closed']}", 590),
-                      (f"{number(row['load_pct'])} %", 760), (f"{number(row['mem_gib'], 1)} GiB", 830)]
+                      (f"{number(row['load_pct'])} %", 760), (f"{number(row['mem_gib'], 1)} GiB", 830),
+                      (f"{first_pass(row['audit'])} / {first_pass(row['ci'])}", 920)]
             for index, (value, cx) in enumerate(values):
                 if cx < width - 60:
                     room = (columns[index + 1][1] if index + 1 < len(columns) else width) - cx - 8

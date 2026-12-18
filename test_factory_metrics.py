@@ -63,7 +63,8 @@ class GateTests(unittest.TestCase):
         self.assertTrue(result['load'])
         self.assertTrue(result['memory'])
         self.assertTrue(result['throughput'], '23 merged > 21 merged')
-        self.assertIsNone(result['first_pass'], 'Not in the metrics: never guessed')
+        self.assertIsNone(result['first_pass']['audit']['rate'], 'Absent fields are no data, never zero')
+        self.assertIsNone(result['first_pass']['ci']['ok'])
 
     def test_without_thresholds_or_history_checks_are_unknown(self):
         result = gate(parse(lines(DAY17)), 'Limits only.')
@@ -179,6 +180,64 @@ class AuditRegressionTests(unittest.TestCase):
         path.write_bytes(b'junk\n' + tail)
         self.assertEqual(path.stat().st_size - factory_metrics.MAX_BYTES, 5, 'The cut falls on the DAY17 line')
         self.assertIn('2026-12-17', [d['day'] for d in MetricsFile(path).read()])
+
+
+def with_first_pass(record, **repos):
+    """A copy of record whose repos carry first-pass counts: name=(audit or None, ci or None)."""
+    record = json.loads(json.dumps(record))
+    for name, (audit, ci) in repos.items():
+        repo = record['repos'].setdefault(name, {})
+        if audit:
+            repo['audit_first_pass'] = {'reviewed': audit[1], 'first_pass': audit[0]}
+        if ci:
+            repo['ci_first_pass'] = {'heads': ci[1], 'green_first': ci[0]}
+    return record
+
+
+class FirstPassTests(unittest.TestCase):
+    def test_counts_sum_across_repositories_and_missing_is_no_data(self):
+        day = with_first_pass(DAY17, **{'ai-sdlc': (None, (42, 61)), 'context-peer': ((1, 2), (19, 25))})
+        row = summarize(parse(lines(day))[0])
+        self.assertEqual(row['ci'], (61, 86))
+        self.assertEqual(row['audit'], (1, 2), 'Only repositories with the field count')
+        self.assertIsNone(summarize(parse(lines(DAY16))[0])['audit'])
+
+    def test_invalid_counts_are_dropped(self):
+        day = json.loads(json.dumps(DAY17))
+        day['repos']['ai-sdlc']['ci_first_pass'] = {'heads': 3, 'green_first': 5}  # passed > total
+        day['repos']['context-peer']['audit_first_pass'] = {'reviewed': '2', 'first_pass': 1}
+        row = summarize(parse(lines(day))[0])
+        self.assertIsNone(row['ci'])
+        self.assertIsNone(row['audit'])
+
+    def test_a_backfill_with_a_newer_taken_time_wins(self):
+        old = dict(DAY16, taken='2026-12-18T15:04:16+00:00')
+        backfill = with_first_pass(dict(DAY16, taken='2026-12-18T18:02:37+00:00'), **{'ai-sdlc': (None, (36, 69))})
+        self.assertEqual(summarize(parse(lines(backfill, old))[0])['ci'], (36, 69), 'Newest taken, not file order')
+        self.assertEqual(summarize(parse(lines(old, backfill))[0])['ci'], (36, 69))
+        future = dict(DAY16, taken='2099-01-01T00:00:00+00:00')
+        self.assertEqual(summarize(parse(lines(backfill, future))[0])['ci'], (36, 69),
+                         'A future taken time does not win')
+
+    def test_gate_compares_the_latest_rate_with_the_pooled_baseline(self):
+        days = parse(lines(with_first_pass(DAY16, **{'ai-sdlc': (None, (36, 69))}),
+                           with_first_pass(DAY17, **{'ai-sdlc': ((1, 5), (42, 61)), 'context-peer': (None, (19, 25))})))
+        result = gate(days, WIP.replace('the baseline', 'the 2026-12-16..18 baseline'))
+        ci, audit = result['first_pass']['ci'], result['first_pass']['audit']
+        self.assertEqual(result['first_pass']['window'], ['2026-12-16', '2026-12-18'])
+        self.assertAlmostEqual(ci['rate'], 61 / 86 * 100)
+        self.assertAlmostEqual(ci['baseline'], 97 / 155 * 100)
+        self.assertTrue(ci['ok'])
+        self.assertEqual((audit['rate'], audit['baseline'], audit['ok']), (20.0, 20.0, True), 'Baseline starts when data does')
+        self.assertIsNone(gate(days, WIP)['first_pass']['ci']['ok'], 'No baseline window published: unknown')
+
+    def test_baseline_window_forms(self):
+        from factory_metrics import baseline_window
+        import datetime
+        self.assertEqual(baseline_window('the 2026-12-16..2026-12-18 baseline'),
+                         (datetime.date(2026, 12, 16), datetime.date(2026, 12, 18)))
+        self.assertIsNone(baseline_window('2026-12-18..16'), 'Reversed')
+        self.assertIsNone(baseline_window('2026-02-30..31'), 'Impossible date')
 
 
 if __name__ == '__main__':
