@@ -26,7 +26,8 @@ CONFIG = Path(os.environ.get('TIAMOS_CPEER_CONFIG') or HOME / '.config/tiamos/co
 PYTHON = Path(os.environ.get('TIAMOS_CPEER_PYTHON') or HOME / '.local/share/tiamos/context-peer/venv/bin/python')
 BRIDGE = Path(__file__).resolve().parent / 'context_peer_bridge.py'
 MAX_LINE = 4 * 1024 * 1024
-STALE_AFTER = 90
+# Above the helper's longest idle interval (120 s plus jitter): heartbeats keep data fresh.
+STALE_AFTER = 300
 PRESENCE_TTL = 15 * 60
 # 'listening' (blocked in a fetch, waiting for messages) comes with per-instance presence (context-peer #22).
 STATES = ('working', 'waiting-review', 'blocked', 'idle', 'listening')
@@ -74,6 +75,9 @@ def validate(raw, now=None):
         return None
     if raw['status'] == 'error':
         return {'status': 'error', 'error': text(raw.get('error'), 120), 'received': now}
+    if raw.get('unchanged') is True:
+        # The helper checked the hub and nothing moved: keep the snapshot, refresh its age.
+        return {'status': 'heartbeat', 'received': now}
     def items(key, kind):
         value = raw.get(key)
         return value if isinstance(value, kind) else kind()
@@ -408,9 +412,14 @@ class PeerNetwork:
                 if snapshot['status'] == 'ok':
                     self.last_ok, self.snapshot, self.error = snapshot['received'], snapshot, None
                     delivered = True
+                    self.version += 1
+                elif snapshot['status'] == 'heartbeat':
+                    if self.snapshot is not None:
+                        self.last_ok, self.error = snapshot['received'], None
+                        delivered = True
                 else:
                     self.error = snapshot['error']
-                self.version += 1
+                    self.version += 1
         return delivered
 
     def status(self, now=None):
