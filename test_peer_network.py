@@ -910,7 +910,7 @@ class WindowsWslTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         path = Path(folder.name) / 'wsl.json'
         if content is not None:
-            path.write_text(content)
+            path.write_text(content, encoding='utf-8')
         return path
 
     def test_marker_names_the_distribution(self):
