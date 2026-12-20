@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -31,6 +32,15 @@ HOME = Path.home()
 CONFIG = Path(os.environ.get('TIAMOS_CPEER_CONFIG') or HOME / '.config/tiamos/context-peer/config.toml')
 PYTHON = Path(os.environ.get('TIAMOS_CPEER_PYTHON') or HOME / '.local/share/tiamos/context-peer/venv/bin/python')
 BRIDGE = Path(os.environ.get('TIAMOS_CPEER_BRIDGE') or Path(__file__).resolve().parent / 'context_peer_bridge.py')
+# Windows: context-peer runs only inside WSL2 (it needs POSIX permissions for its credentials). The WSL
+# installer writes this marker on the Windows side; without it tiamos never starts WSL.
+WSL_MARKER = HOME / '.config/tiamos/context-peer/wsl.json'
+WSL_DISTRO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.A)
+# Fixed text (no untrusted input): the reader and its environment live in the WSL user's home.
+# TIAMOS_PARENT_PIPE: the reader exits when tiamos closes its stdin (wsl.exe relays the close), so a
+# killed wsl.exe never leaves a reader holding a hub connection.
+WSL_SCRIPT = ('TIAMOS_PARENT_PIPE=1 exec "$HOME/.local/share/tiamos/context-peer/venv/bin/python" -I '
+              '"$HOME/.local/share/tiamos/context-peer/context_peer_bridge.py"')
 MAX_LINE = 4 * 1024 * 1024
 # Above the helper's longest idle interval (120 s plus jitter): heartbeats keep data fresh.
 STALE_AFTER = 300
@@ -434,13 +444,48 @@ def ago(seconds):
 
 # Only what the helper needs: never the desktop's tokens or agent sockets.
 ENV_ALLOW = ('HOME', 'PATH', 'LANG', 'LANGUAGE', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'TMPDIR')
+# What wsl.exe itself needs on Windows. WSLENV is never passed, so no Windows variable reaches WSL.
+WINDOWS_ENV_ALLOW = ('SYSTEMROOT', 'WINDIR', 'PATHEXT', 'COMSPEC', 'USERPROFILE', 'LOCALAPPDATA',
+                     'APPDATA', 'TEMP', 'TMP', 'SYSTEMDRIVE')
+
+
+def wsl_distro(marker=None):
+    """The WSL distribution named by the installer's marker: '' for the default one, None without a valid marker."""
+    marker = marker or WSL_MARKER
+    try:
+        with open(marker, 'rb') as stream:
+            raw = stream.read(4097)
+        data = json.loads(raw.decode('utf-8-sig')) if len(raw) <= 4096 else None
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or type(data.get('version')) is not int or data['version'] != 1:
+        return None
+    distro = data.get('distro', '')
+    if not isinstance(distro, str):
+        return None
+    return distro if distro == '' or WSL_DISTRO.fullmatch(distro) else None
+
+
+def wsl_executable():
+    """wsl.exe by absolute path: never a file of that name in the app directory or the working directory."""
+    return os.path.join(os.environ.get('SYSTEMROOT') or r'C:\Windows', 'System32', 'wsl.exe')
+
+
+def wsl_command(distro):
+    return [wsl_executable()] + (['-d', distro] if distro else []) + ['--cd', '~', '--exec', 'sh', '-c', WSL_SCRIPT]
 
 
 class PeerNetwork:
     """Supervise the read-only helper: restart it with backoff; never block the UI thread."""
 
-    def __init__(self, config=CONFIG, python=PYTHON, bridge=BRIDGE, backoff=5.0):
+    def __init__(self, config=CONFIG, python=PYTHON, bridge=BRIDGE, backoff=5.0, wsl='auto'):
         self.config, self.python, self.bridge = Path(config), Path(python), Path(bridge)
+        # None: a local helper. A string: run the helper in that WSL distribution ('' = default).
+        # 'auto' follows the installer's marker on Windows, and only for the default local paths.
+        if wsl == 'auto':
+            defaults = (self.config, self.python, self.bridge) == (Path(CONFIG), Path(PYTHON), Path(BRIDGE))
+            wsl = wsl_distro() if os.name == 'nt' and defaults else None
+        self.wsl = wsl
         self.initial_backoff = backoff
         self.process = None
         self.snapshot = None
@@ -454,9 +499,22 @@ class PeerNetwork:
         self.oversized = False
 
     def configured(self):
+        if self.wsl is not None:
+            return os.path.isfile(wsl_executable())
         return self.config.is_file() and self.python.is_file() and self.bridge.is_file()
 
+    def command(self):
+        if self.wsl is not None:
+            return wsl_command(self.wsl)
+        return [str(self.python), '-I', str(self.bridge)]
+
     def environment(self):
+        if self.wsl is not None:
+            # The reader finds its configuration in the WSL home; no Windows variable (not even PATH,
+            # which WSL would append to the Linux PATH) is forwarded beyond what wsl.exe needs.
+            env = {key: value for key, value in os.environ.items() if key.upper() in WINDOWS_ENV_ALLOW}
+            env['PATH'] = os.path.join(os.environ.get('SYSTEMROOT') or r'C:\Windows', 'System32')
+            return env
         env = {key: value for key, value in os.environ.items() if key in ENV_ALLOW or key.startswith('LC_')}
         env.update(CPEER_CONFIG=str(self.config), CPEER_STATE_DIR=str(self.config.parent / 'state'))
         return env
@@ -472,9 +530,11 @@ class PeerNetwork:
         backoff = self.initial_backoff
         while not self.closed.is_set():
             try:
-                process = subprocess.Popen([str(self.python), '-I', str(self.bridge)], stdin=subprocess.DEVNULL,
+                process = subprocess.Popen(self.command(),
+                                           stdin=subprocess.PIPE if self.wsl is not None else subprocess.DEVNULL,
                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                           env=self.environment(), start_new_session=True)
+                                           env=self.environment(), start_new_session=os.name != 'nt',
+                                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             except OSError as error:
                 with self.lock:
                     self.error = type(error).__name__
@@ -482,9 +542,18 @@ class PeerNetwork:
             else:
                 with self.lock:
                     self.process = process
-                if self._read(process):
+                delivered = self._read(process)
+                if delivered:
                     backoff = self.initial_backoff  # it delivered data: the next failure retries quickly
                 self._stop(process)
+                if not delivered and not self.closed.is_set() and self.error is None:
+                    # A helper that exits without a line (missing WSL distribution, reader or client)
+                    # is an error to show, not an endless "connecting". A reported error is kept.
+                    with self.lock:
+                        code = process.returncode
+                        self.error = (f'WSL: lector no disponible (código {code})' if self.wsl is not None
+                                      else f'el lector terminó sin datos (código {code})')
+                        self.version += 1
             if self.closed.wait(backoff):
                 break
             self.restarts += 1
@@ -533,7 +602,8 @@ class PeerNetwork:
     def status(self, now=None):
         now = time.time() if now is None else now
         if not self.configured():
-            return {'state': 'disabled', 'text': 'context-peer no configurado'}
+            return {'state': 'disabled', 'text': 'context-peer no configurado' +
+                    (' (en Windows se lee desde WSL2; ver README)' if os.name == 'nt' else '')}
         with self.lock:
             snapshot, last_ok, error = self.snapshot, self.last_ok, self.error
         if error and not snapshot:
@@ -548,6 +618,11 @@ class PeerNetwork:
 
     @staticmethod
     def _stop(process):
+        if process.stdin is not None:
+            try:
+                process.stdin.close()  # the WSL reader exits on end of input (TIAMOS_PARENT_PIPE)
+            except OSError:
+                pass
         if process.poll() is None:
             process.terminate()
             try:
