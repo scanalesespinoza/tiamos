@@ -322,6 +322,15 @@ tiamos can show agents on other machines that coordinate through a [context-peer
   ```
 
   This creates a private virtual environment (`~/.local/share/tiamos/context-peer/venv`) with context-peer pinned to a reviewed commit. It installs the bundle into `~/.config/tiamos/context-peer/` (directory mode 700, credentials and key mode 600). tiamos's own Python never imports context-peer: a small helper (`context_peer_bridge.py`) runs in that environment and passes verified snapshots to tiamos as JSON lines.
+- **Windows:** context-peer runs only inside WSL2 (it needs POSIX permissions to protect its credentials; see its [WSL2 guide](https://github.com/os-santiago/context-peer/blob/main/docs/wsl2.md)), so tiamos.exe reads the hub through WSL2. In a WSL2 distribution with Python 3.11+, as your Linux user:
+
+  ```sh
+  git clone https://github.com/scanalesespinoza/tiamos.git ~/tiamos
+  install -m 600 /mnt/c/Users/YOU/Downloads/tiamos.cpeer-bundle.tar ~/ && rm /mnt/c/Users/YOU/Downloads/tiamos.cpeer-bundle.tar
+  python3 ~/tiamos/scripts/install_context_peer.py --bundle ~/tiamos.cpeer-bundle.tar --bundle-sha256 <hash> --delete-bundle
+  ```
+
+  Keep the bundle and everything it installs under the Linux home, never under `/mnt/c`. Besides the client and the identity, the installer copies the reader into `~/.local/share/tiamos/context-peer/` and writes `%USERPROFILE%\.config\tiamos\context-peer\wsl.json` (the distribution name only, no secrets). With that marker, tiamos.exe starts the reader with `wsl.exe -d <distribution> --exec …` (no console window, no Windows variables forwarded) and shows the same views; without it, tiamos never starts WSL. Then restart tiamos on Windows. The hub sees the **Windows host's LAN IP**: the hub firewall must allow it (WSL2 guide, section 3). After Windows sleeps, a lagging WSL clock can break TLS (`sudo hwclock -s` or `wsl --shutdown`). Update later with `python3 ~/tiamos/scripts/install_context_peer.py --upgrade-client` after `git -C ~/tiamos pull`.
 - **What it reads:** only verified items. context-peer drops any message or document with a missing, invalid or unknown signature, and tiamos shows how many were dropped. It reads presence, message threads (both subject formats, through the library's own decoding), the latest handoff per project and decisions. The helper reads the stream by sequence and creates no consumers.
 - **Observatory → Red de agentes** (or **M**):
   - **Participating agents:** remote agents and the human, with their state (working, waiting for review, blocked, idle). Without fresh presence, a verified message from the last 15 minutes shows the agent as **Activo por mensajes**. Each card shows the project, presence note and last verified message. Arcs show how many messages each pair exchanged in the last two hours.

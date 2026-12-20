@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -31,6 +32,13 @@ HOME = Path.home()
 CONFIG = Path(os.environ.get('TIAMOS_CPEER_CONFIG') or HOME / '.config/tiamos/context-peer/config.toml')
 PYTHON = Path(os.environ.get('TIAMOS_CPEER_PYTHON') or HOME / '.local/share/tiamos/context-peer/venv/bin/python')
 BRIDGE = Path(os.environ.get('TIAMOS_CPEER_BRIDGE') or Path(__file__).resolve().parent / 'context_peer_bridge.py')
+# Windows: context-peer runs only inside WSL2 (it needs POSIX permissions for its credentials). The WSL
+# installer writes this marker on the Windows side; without it tiamos never starts WSL.
+WSL_MARKER = HOME / '.config/tiamos/context-peer/wsl.json'
+WSL_DISTRO = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', re.A)
+# Fixed text (no untrusted input): the reader and its environment live in the WSL user's home.
+WSL_SCRIPT = ('exec "$HOME/.local/share/tiamos/context-peer/venv/bin/python" -I '
+              '"$HOME/.local/share/tiamos/context-peer/context_peer_bridge.py"')
 MAX_LINE = 4 * 1024 * 1024
 # Above the helper's longest idle interval (120 s plus jitter): heartbeats keep data fresh.
 STALE_AFTER = 300
@@ -434,13 +442,34 @@ def ago(seconds):
 
 # Only what the helper needs: never the desktop's tokens or agent sockets.
 ENV_ALLOW = ('HOME', 'PATH', 'LANG', 'LANGUAGE', 'TZ', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'TMPDIR')
+# What wsl.exe itself needs on Windows. WSLENV is never passed, so no Windows variable reaches WSL.
+WINDOWS_ENV_ALLOW = ('SYSTEMROOT', 'WINDIR', 'PATH', 'PATHEXT', 'COMSPEC', 'USERPROFILE', 'LOCALAPPDATA',
+                     'APPDATA', 'TEMP', 'TMP', 'SYSTEMDRIVE')
+
+
+def wsl_distro(marker=WSL_MARKER):
+    """The WSL distribution named by the installer's marker: '' for the default one, None without a valid marker."""
+    try:
+        data = json.loads(Path(marker).read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get('version') != 1:
+        return None
+    distro = data.get('distro') or ''
+    return distro if distro == '' or (isinstance(distro, str) and WSL_DISTRO.fullmatch(distro)) else None
+
+
+def wsl_command(distro):
+    return ['wsl.exe'] + (['-d', distro] if distro else []) + ['--exec', 'sh', '-c', WSL_SCRIPT]
 
 
 class PeerNetwork:
     """Supervise the read-only helper: restart it with backoff; never block the UI thread."""
 
-    def __init__(self, config=CONFIG, python=PYTHON, bridge=BRIDGE, backoff=5.0):
+    def __init__(self, config=CONFIG, python=PYTHON, bridge=BRIDGE, backoff=5.0, wsl=None):
         self.config, self.python, self.bridge = Path(config), Path(python), Path(bridge)
+        # None: a local helper. A string: run the helper in that WSL distribution ('' = default).
+        self.wsl = wsl if wsl is not None else (wsl_distro() if os.name == 'nt' else None)
         self.initial_backoff = backoff
         self.process = None
         self.snapshot = None
@@ -454,9 +483,19 @@ class PeerNetwork:
         self.oversized = False
 
     def configured(self):
+        if self.wsl is not None:
+            return shutil.which('wsl.exe') is not None
         return self.config.is_file() and self.python.is_file() and self.bridge.is_file()
 
+    def command(self):
+        if self.wsl is not None:
+            return wsl_command(self.wsl)
+        return [str(self.python), '-I', str(self.bridge)]
+
     def environment(self):
+        if self.wsl is not None:
+            # The reader finds its configuration in the WSL home; nothing from Windows is forwarded.
+            return {key: value for key, value in os.environ.items() if key.upper() in WINDOWS_ENV_ALLOW}
         env = {key: value for key, value in os.environ.items() if key in ENV_ALLOW or key.startswith('LC_')}
         env.update(CPEER_CONFIG=str(self.config), CPEER_STATE_DIR=str(self.config.parent / 'state'))
         return env
@@ -472,9 +511,10 @@ class PeerNetwork:
         backoff = self.initial_backoff
         while not self.closed.is_set():
             try:
-                process = subprocess.Popen([str(self.python), '-I', str(self.bridge)], stdin=subprocess.DEVNULL,
+                process = subprocess.Popen(self.command(), stdin=subprocess.DEVNULL,
                                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                                           env=self.environment(), start_new_session=True)
+                                           env=self.environment(), start_new_session=os.name != 'nt',
+                                           creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
             except OSError as error:
                 with self.lock:
                     self.error = type(error).__name__
@@ -533,7 +573,8 @@ class PeerNetwork:
     def status(self, now=None):
         now = time.time() if now is None else now
         if not self.configured():
-            return {'state': 'disabled', 'text': 'context-peer no configurado'}
+            return {'state': 'disabled', 'text': 'context-peer no configurado' +
+                    (' (en Windows se lee desde WSL2; ver README)' if os.name == 'nt' else '')}
         with self.lock:
             snapshot, last_ok, error = self.snapshot, self.last_ok, self.error
         if error and not snapshot:

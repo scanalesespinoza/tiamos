@@ -8,7 +8,8 @@ on stdout. Peer text is neutralised by the library before it leaves.
 Credentials are referenced by path in the config and never printed.
 
 Usage (tiamos starts it): python -I context_peer_bridge.py
-Environment: CPEER_CONFIG, CPEER_STATE_DIR.
+Environment: CPEER_CONFIG, CPEER_STATE_DIR (default: tiamos's own configuration under
+~/.config/tiamos/context-peer, which is how tiamos on Windows runs it inside WSL2).
 
 Change-driven polling: each cycle reads only STREAM.INFO of the message,
 presence and log streams (3 requests) and re-reads a source only when its
@@ -252,7 +253,15 @@ def next_interval(idle_cycles, rng=random.random):
     return base * (0.9 + 0.2 * rng())
 
 
+def default_environment():
+    """tiamos's own observer configuration when the caller does not name one (WSL2 launches)."""
+    base = Path.home() / '.config/tiamos/context-peer'
+    os.environ.setdefault('CPEER_CONFIG', str(base / 'config.toml'))
+    os.environ.setdefault('CPEER_STATE_DIR', str(base / 'state'))
+
+
 async def run():
+    default_environment()
     from context_peer import config as config_module
     from context_peer.client import Peer
     parent = os.getppid()

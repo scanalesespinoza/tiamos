@@ -900,3 +900,80 @@ class ExtendedPresenceTests(unittest.TestCase):
         finally:
             for name, module in saved.items():
                 sys.modules.pop(name, None) if module is None else sys.modules.__setitem__(name, module)
+
+
+class WindowsWslTests(unittest.TestCase):
+    """tiamos on Windows reads the hub through WSL2, where context-peer and its credentials live."""
+
+    def marker(self, content):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        path = Path(folder.name) / 'wsl.json'
+        if content is not None:
+            path.write_text(content)
+        return path
+
+    def test_marker_names_the_distribution(self):
+        from peer_network import wsl_distro
+        self.assertEqual(wsl_distro(self.marker('{"version": 1, "distro": "Ubuntu-24.04"}')), 'Ubuntu-24.04')
+        self.assertEqual(wsl_distro(self.marker('{"version": 1, "distro": ""}')), '', 'Default distribution')
+        for bad in (None, 'not json', '[]', '{"version": 2, "distro": "x"}',
+                    '{"version": 1, "distro": "-d evil"}', '{"version": 1, "distro": "a b"}',
+                    '{"version": 1, "distro": "x;rm"}', '{"version": 1, "distro": 7}'):
+            self.assertIsNone(wsl_distro(self.marker(bad)), bad)
+
+    def test_command_and_environment(self):
+        from unittest.mock import patch
+        from peer_network import WSL_SCRIPT
+        network = PeerNetwork(wsl='Ubuntu')
+        self.assertEqual(network.command(), ['wsl.exe', '-d', 'Ubuntu', '--exec', 'sh', '-c', WSL_SCRIPT])
+        self.assertEqual(PeerNetwork(wsl='').command()[:2], ['wsl.exe', '--exec'])
+        with patch.dict(os.environ, {'SYSTEMROOT': 'C:\\Windows', 'WSLENV': 'SECRET/u', 'GITHUB_TOKEN': 't',
+                                     'CPEER_CONFIG': 'x'}, clear=False):
+            env = network.environment()
+        self.assertEqual(env.get('SYSTEMROOT'), 'C:\\Windows')
+        for leaked in ('WSLENV', 'GITHUB_TOKEN', 'CPEER_CONFIG', 'CPEER_STATE_DIR'):
+            self.assertNotIn(leaked, env)
+        with patch('peer_network.shutil.which', return_value=None):
+            self.assertFalse(network.configured(), 'No WSL: disabled, never an error loop')
+        with patch('peer_network.shutil.which', return_value='C:\\Windows\\System32\\wsl.exe'):
+            self.assertTrue(network.configured())
+        self.assertIsNone(PeerNetwork().wsl if os.name != 'nt' else None)
+
+    def test_reader_defaults_to_tiamos_own_configuration(self):
+        fake = types.ModuleType('context_peer')
+        fake.textsafe = types.SimpleNamespace(neutralize=lambda text, multiline=True: text)
+        saved = {name: sys.modules.get(name) for name in ('context_peer', 'context_peer.textsafe')}
+        sys.modules.update({'context_peer': fake, 'context_peer.textsafe': fake.textsafe})
+        try:
+            import context_peer_bridge
+            from unittest.mock import patch
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('CPEER_CONFIG', None)
+                os.environ.pop('CPEER_STATE_DIR', None)
+                context_peer_bridge.default_environment()
+                self.assertTrue(os.environ['CPEER_CONFIG'].endswith(os.path.join('tiamos', 'context-peer', 'config.toml'))
+                                or os.environ['CPEER_CONFIG'].endswith('tiamos/context-peer/config.toml'))
+            with patch.dict(os.environ, {'CPEER_CONFIG': '/given/config.toml'}, clear=False):
+                context_peer_bridge.default_environment()
+                self.assertEqual(os.environ['CPEER_CONFIG'], '/given/config.toml', 'An explicit value wins')
+        finally:
+            for name, module in saved.items():
+                sys.modules.pop(name, None) if module is None else sys.modules.__setitem__(name, module)
+
+    def test_installer_writes_a_secret_free_marker_inside_wsl(self):
+        import importlib.util
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location('install_context_peer', Path(__file__).parent / 'scripts' / 'install_context_peer.py')
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        with patch.object(installer, 'windows_home', return_value=Path(folder.name)), \
+             patch.dict(os.environ, {'WSL_DISTRO_NAME': 'Ubuntu-24.04'}):
+            marker = installer.write_windows_marker()
+        self.assertEqual(json.loads(marker.read_text()), {'version': 1, 'distro': 'Ubuntu-24.04'})
+        from peer_network import wsl_distro
+        self.assertEqual(wsl_distro(marker), 'Ubuntu-24.04', 'What the installer writes, tiamos accepts')
+        with patch.object(installer, 'windows_home', return_value=None):
+            self.assertIsNone(installer.write_windows_marker(), 'Native Linux: no marker')
