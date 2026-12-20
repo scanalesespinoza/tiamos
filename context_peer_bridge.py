@@ -253,6 +253,21 @@ def next_interval(idle_cycles, rng=random.random):
     return base * (0.9 + 0.2 * rng())
 
 
+def watch_parent_pipe():
+    """Exit when the parent closes our stdin (set by tiamos's WSL launch, where getppid cannot see it)."""
+    import threading
+
+    def wait_for_end():
+        try:
+            while sys.stdin.buffer.read(4096):
+                pass
+        except (OSError, ValueError):
+            pass
+        os._exit(0)
+
+    threading.Thread(target=wait_for_end, daemon=True).start()
+
+
 def default_environment():
     """tiamos's own observer configuration when the caller does not name one (WSL2 launches)."""
     base = Path.home() / '.config/tiamos/context-peer'
@@ -262,6 +277,8 @@ def default_environment():
 
 async def run():
     default_environment()
+    if os.environ.get('TIAMOS_PARENT_PIPE') == '1':
+        watch_parent_pipe()
     from context_peer import config as config_module
     from context_peer.client import Peer
     parent = os.getppid()

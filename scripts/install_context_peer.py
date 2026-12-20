@@ -75,22 +75,41 @@ def installed_commit():
 def install_bridge():
     """A copy of the read-only reader next to the client (tiamos on Windows runs it inside WSL2)."""
     source = Path(__file__).resolve().parent.parent / 'context_peer_bridge.py'
+    if not source.is_file():
+        print(f'warning: {source} not found; run this script from a tiamos checkout to install the reader.')
+        return
     target = VENV.parent / 'context_peer_bridge.py'
     shutil.copyfile(source, target)
     os.chmod(target, 0o644)
 
 
-def windows_home():
-    """The Windows user profile as a WSL path, or None outside WSL (or without interop)."""
+def in_wsl():
     try:
-        if 'microsoft' not in Path('/proc/version').read_text().lower():
-            return None
-        profile = subprocess.run(['cmd.exe', '/c', 'echo %USERPROFILE%'], capture_output=True, text=True,
-                                 timeout=20, cwd='/mnt/c').stdout.strip()
+        return 'microsoft' in Path('/proc/version').read_text().lower()
+    except OSError:
+        return False
+
+
+def windows_home():
+    """The Windows user profile as a WSL path, or None outside WSL (or without interop).
+
+    PowerShell is asked for UTF-8 explicitly: cmd.exe prints in the OEM code page,
+    which garbles names such as C:\\Users\\Sebastián.
+    """
+    if not in_wsl():
+        return None
+    script = '[Console]::OutputEncoding = [Text.Encoding]::UTF8; [Console]::Write($env:USERPROFILE)'
+    try:
+        drive = subprocess.run(['wslpath', '-u', 'C:\\'], capture_output=True, text=True, timeout=10).stdout.strip()
+        cwd = drive if drive and Path(drive).is_dir() else None  # avoids the UNC working-directory warning
+        output = subprocess.run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+                                capture_output=True, timeout=30, cwd=cwd).stdout
+        profile = output.decode('utf-8', errors='strict').strip().lstrip('\ufeff')
         if not profile or '%' in profile:
             return None
-        path = subprocess.run(['wslpath', '-u', profile], capture_output=True, text=True, timeout=10).stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+        path = subprocess.run(['wslpath', '-u', profile], capture_output=True, text=True,
+                              encoding='utf-8', timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError, ValueError):
         return None
     return Path(path) if path and Path(path).is_dir() else None
 
@@ -120,9 +139,20 @@ def install_client(package):
 
 
 def announce_windows():
-    marker = write_windows_marker()
+    """Best effort: a failure here never aborts an install that already succeeded."""
+    try:
+        marker = write_windows_marker()
+    except (OSError, ValueError) as error:
+        marker, problem = None, type(error).__name__
+    else:
+        problem = 'Windows interop or the Windows profile was not available'
     if marker is not None:
         print(f'WSL2: tiamos on Windows will read the hub through this distribution (marker: {marker}).')
+    elif in_wsl():
+        distro = os.environ.get('WSL_DISTRO_NAME', '')
+        print(f'warning: could not write the Windows marker ({problem}). Create it by hand on Windows as '
+              f'%USERPROFILE%\\.config\\tiamos\\context-peer\\wsl.json with: '
+              f'{json.dumps({"version": 1, "distro": distro})}')
 
 
 def main():

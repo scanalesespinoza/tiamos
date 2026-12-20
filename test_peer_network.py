@@ -917,28 +917,74 @@ class WindowsWslTests(unittest.TestCase):
         from peer_network import wsl_distro
         self.assertEqual(wsl_distro(self.marker('{"version": 1, "distro": "Ubuntu-24.04"}')), 'Ubuntu-24.04')
         self.assertEqual(wsl_distro(self.marker('{"version": 1, "distro": ""}')), '', 'Default distribution')
-        for bad in (None, 'not json', '[]', '{"version": 2, "distro": "x"}',
+        self.assertEqual(wsl_distro(self.marker('\ufeff{"version": 1, "distro": "Debian"}')), 'Debian',
+                         'A marker re-saved with a BOM still works')
+        for bad in (None, 'not json', '[]', '{"version": 2, "distro": "x"}', '{"version": true, "distro": "x"}',
                     '{"version": 1, "distro": "-d evil"}', '{"version": 1, "distro": "a b"}',
-                    '{"version": 1, "distro": "x;rm"}', '{"version": 1, "distro": 7}'):
-            self.assertIsNone(wsl_distro(self.marker(bad)), bad)
+                    '{"version": 1, "distro": "x;rm"}', '{"version": 1, "distro": 7}',
+                    '{"version": 1, "distro": false}', '{"version": 1, "distro": []}',
+                    '{"version": 1, "distro": "x", "pad": "' + 'a' * 5000 + '"}'):
+            self.assertIsNone(wsl_distro(self.marker(bad)), bad[:60] if bad else bad)
 
     def test_command_and_environment(self):
         from unittest.mock import patch
         from peer_network import WSL_SCRIPT
+        from peer_network import wsl_executable
         network = PeerNetwork(wsl='Ubuntu')
-        self.assertEqual(network.command(), ['wsl.exe', '-d', 'Ubuntu', '--exec', 'sh', '-c', WSL_SCRIPT])
-        self.assertEqual(PeerNetwork(wsl='').command()[:2], ['wsl.exe', '--exec'])
+        with patch.dict(os.environ, {'SYSTEMROOT': 'C:\\Windows'}):
+            exe = wsl_executable()
+            self.assertEqual(network.command(), [exe, '-d', 'Ubuntu', '--cd', '~', '--exec', 'sh', '-c', WSL_SCRIPT])
+            self.assertEqual(PeerNetwork(wsl='').command()[1:3], ['--cd', '~'])
+        self.assertTrue(exe.endswith(os.path.join('System32', 'wsl.exe')), 'Absolute, never searched on PATH')
+        self.assertIn('TIAMOS_PARENT_PIPE=1', WSL_SCRIPT)
         with patch.dict(os.environ, {'SYSTEMROOT': 'C:\\Windows', 'WSLENV': 'SECRET/u', 'GITHUB_TOKEN': 't',
                                      'CPEER_CONFIG': 'x'}, clear=False):
             env = network.environment()
         self.assertEqual(env.get('SYSTEMROOT'), 'C:\\Windows')
+        self.assertEqual(env['PATH'], os.path.join('C:\\Windows', 'System32'), 'Windows PATH is not forwarded')
         for leaked in ('WSLENV', 'GITHUB_TOKEN', 'CPEER_CONFIG', 'CPEER_STATE_DIR'):
             self.assertNotIn(leaked, env)
-        with patch('peer_network.shutil.which', return_value=None):
+        with patch('peer_network.os.path.isfile', return_value=False):
             self.assertFalse(network.configured(), 'No WSL: disabled, never an error loop')
-        with patch('peer_network.shutil.which', return_value='C:\\Windows\\System32\\wsl.exe'):
+        with patch('peer_network.os.path.isfile', return_value=True):
             self.assertTrue(network.configured())
-        self.assertIsNone(PeerNetwork().wsl if os.name != 'nt' else None)
+
+    def test_the_marker_applies_only_on_windows_with_default_paths(self):
+        from unittest.mock import patch
+        marker = self.marker('{"version": 1, "distro": "Ubuntu"}')
+        with patch('peer_network.WSL_MARKER', marker), patch('peer_network.os.name', 'nt'):
+            self.assertEqual(PeerNetwork().wsl, 'Ubuntu')
+            self.assertIsNone(PeerNetwork(config=marker, python=marker, bridge=marker).wsl,
+                              'Explicit local paths (tests, overrides) never switch to WSL')
+        with patch('peer_network.WSL_MARKER', marker):
+            self.assertIsNone(PeerNetwork().wsl if os.name != 'nt' else None)
+
+    def test_a_helper_that_exits_without_data_is_an_error(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        config = Path(folder.name) / 'config.toml'
+        config.write_text('role = "observer"\n')
+        bridge = Path(folder.name) / 'bridge.py'
+        bridge.write_text('import sys; sys.exit(127)\n')
+        network = PeerNetwork(config=config, python=sys.executable, bridge=bridge, backoff=30)
+        self.addCleanup(network.close)
+        network.start()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and not network.error:
+            time.sleep(.05)
+        self.assertIn('127', network.error or '', 'Not an endless "connecting"')
+
+    def test_the_reader_exits_when_its_parent_closes_stdin(self):
+        import subprocess
+        code = ('import sys, time; sys.path.insert(0, sys.argv[1]); import context_peer_bridge as b; '
+                'b.watch_parent_pipe(); print("ready", flush=True); time.sleep(30)')
+        child = subprocess.Popen([sys.executable, '-c', code, str(Path(__file__).parent)], stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE)
+        self.addCleanup(lambda: child.poll() is None and child.kill())
+        self.addCleanup(child.stdout.close)
+        self.assertEqual(child.stdout.readline().strip(), b'ready')
+        child.stdin.close()
+        self.assertEqual(child.wait(timeout=10), 0)
 
     def test_reader_defaults_to_tiamos_own_configuration(self):
         fake = types.ModuleType('context_peer')
@@ -977,3 +1023,41 @@ class WindowsWslTests(unittest.TestCase):
         self.assertEqual(wsl_distro(marker), 'Ubuntu-24.04', 'What the installer writes, tiamos accepts')
         with patch.object(installer, 'windows_home', return_value=None):
             self.assertIsNone(installer.write_windows_marker(), 'Native Linux: no marker')
+        import io
+        from contextlib import redirect_stdout
+        with patch.object(installer, 'write_windows_marker', side_effect=PermissionError), \
+             patch.object(installer, 'in_wsl', return_value=True), \
+             patch.dict(os.environ, {'WSL_DISTRO_NAME': 'Ubuntu'}):
+            out = io.StringIO()
+            with redirect_stdout(out):
+                installer.announce_windows()  # never raises: the install already succeeded
+        self.assertIn('wsl.json', out.getvalue())
+        self.assertIn('"distro": "Ubuntu"', out.getvalue())
+
+    def test_windows_profile_names_with_accents(self):
+        import importlib.util
+        import subprocess
+        from unittest.mock import patch
+        spec = importlib.util.spec_from_file_location('install_context_peer', Path(__file__).parent / 'scripts' / 'install_context_peer.py')
+        installer = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(installer)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        home = Path(folder.name) / 'Sebastián'
+        home.mkdir()
+
+        def fake_run(argv, **kwargs):
+            if argv[0] == 'powershell.exe':
+                return subprocess.CompletedProcess(argv, 0, stdout='C:\\Users\\Sebastián'.encode('utf-8'))
+            if argv[-1] == 'C:\\':
+                return subprocess.CompletedProcess(argv, 0, stdout=folder.name)
+            return subprocess.CompletedProcess(argv, 0, stdout=str(home))
+        with patch.object(installer, 'in_wsl', return_value=True), patch.object(installer.subprocess, 'run', fake_run):
+            self.assertEqual(installer.windows_home(), home)
+
+        def cp850(argv, **kwargs):  # cmd-style OEM output must not crash the installer
+            if argv[0] == 'powershell.exe':
+                return subprocess.CompletedProcess(argv, 0, stdout='C:\\Users\\Sebastián'.encode('cp850'))
+            return subprocess.CompletedProcess(argv, 0, stdout=folder.name)
+        with patch.object(installer, 'in_wsl', return_value=True), patch.object(installer.subprocess, 'run', cp850):
+            self.assertIsNone(installer.windows_home())
